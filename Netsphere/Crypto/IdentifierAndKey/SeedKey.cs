@@ -26,16 +26,16 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
         _ => SeedKeyHelper.SeedLengthInBase64,
     };
 
-    public bool TryFormat(Span<char> destination, out int written, IConversionOptions? conversionOptions = default)
-        => this.UnsafeTryFormat(destination, out written);
+    public bool TryFormat(Span<char> destination, out int charsWritten, IConversionOptions? conversionOptions = default)
+        => this.UnsafeTryFormat(destination, out charsWritten);
 
     public static bool TryParse(ReadOnlySpan<char> base64url, [MaybeNullWhen(false)] out SeedKey secretKey)
         => TryParse(base64url, out secretKey, out _);
 
-    public static bool TryParse(ReadOnlySpan<char> base64url, [MaybeNullWhen(false)] out SeedKey secretKey, out int read, IConversionOptions? conversionOptions = default)
+    public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out SeedKey secretKey, out int charsRead, IConversionOptions? conversionOptions = default)
     {// !!!seed!!!, !!!seed!!!(s:key)
         Span<byte> seed = stackalloc byte[SeedKeyHelper.SeedSize];
-        if (TryParseSeed(base64url, seed, out var keyOrientation, out read))
+        if (TryParseSeed(source, seed, out var keyOrientation, out charsRead))
         {
             secretKey = new(seed, keyOrientation);
             seed.Clear();
@@ -44,7 +44,7 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
         else
         {
             secretKey = default;
-            read = 0;
+            charsRead = 0;
             return false;
         }
     }

@@ -22,8 +22,6 @@ public enum NetTransmissionMode
 [ValueLinkObject(Isolation = IsolationLevel.Serializable, Restricted = true)]
 internal sealed partial class SendTransmission : IDisposable
 {
-    private const int CongestionControlThreshold = 5;
-
     /* State transitions
      *  SendAndReceiveAsync (Client) : Initial -> Send/Receive Ack -> Receive -> Disposed
      *  SendAsync                   (Client) : Initial -> Send/Receive Ack -> tcs / Disposed
@@ -72,6 +70,8 @@ internal sealed partial class SendTransmission : IDisposable
     internal long AckedMics;
 
 #pragma warning restore SA1401 // Fields should be private
+
+    private const int CongestionControlThreshold = 5;
 
     private readonly Lock lockObject = new();
     private volatile NetTransmissionMode mode;
@@ -162,8 +162,9 @@ internal sealed partial class SendTransmission : IDisposable
 
             try
             {
-                var remainingMilliseconds = timeoutInMilliseconds < 0 ? double.PositiveInfinity :
-                    Math.Max(0, timeoutInMilliseconds - Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                var remainingMilliseconds = timeoutInMilliseconds < 0
+                    ? double.PositiveInfinity
+                    : Math.Max(0, timeoutInMilliseconds - Stopwatch.GetElapsedTime(started).TotalMilliseconds);
                 var interval = TimeSpan.FromMilliseconds(Math.Min(remainingMilliseconds, NetConstants.WaitIntervalMilliseconds));
                 var result = await task.WaitAsync(interval, cancellationToken).ConfigureAwait(false);
                 return result;

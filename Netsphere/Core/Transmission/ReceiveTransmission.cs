@@ -274,8 +274,9 @@ internal sealed partial class ReceiveTransmission : IDisposable
 
                 if (dataPosition == this.totalGene - 1)
                 {
-                    var totalLength = this.totalGene == 1 ? payloadLength :
-                        FirstGeneFrame.MaxGeneLength + ((long)(this.totalGene - 2) * FollowingGeneFrame.MaxGeneLength) + payloadLength;
+                    var totalLength = this.totalGene == 1
+                        ? payloadLength
+                        : FirstGeneFrame.MaxGeneLength + ((long)(this.totalGene - 2) * FollowingGeneFrame.MaxGeneLength) + payloadLength;
                     if ((this.totalGene > 1 && payloadLength == 0) || totalLength > this.Connection.Agreement.MaxBlockSize)
                     {
                         return;
@@ -793,8 +794,9 @@ Cancel:
 
             try
             {
-                var remainingMilliseconds = timeoutInMilliseconds < 0 ? double.PositiveInfinity :
-                    Math.Max(0, timeoutInMilliseconds - Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                var remainingMilliseconds = timeoutInMilliseconds < 0
+                    ? double.PositiveInfinity
+                    : Math.Max(0, timeoutInMilliseconds - Stopwatch.GetElapsedTime(started).TotalMilliseconds);
                 var interval = TimeSpan.FromMilliseconds(Math.Min(remainingMilliseconds, NetConstants.WaitIntervalMilliseconds));
                 var result = await task.WaitAsync(interval, cancellationToken).ConfigureAwait(false);
                 return (result, true);

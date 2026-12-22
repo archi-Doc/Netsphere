@@ -38,7 +38,11 @@ public partial record ConnectionAgreement
     [Key(1)]
     public int MaxBlockSize
     {
-        get => this.maxBlockSize;
+        get
+        {
+            return this.maxBlockSize;
+        }
+
         set
         {
             this.maxBlockSize = value;
@@ -54,7 +58,11 @@ public partial record ConnectionAgreement
     [Key(2)]
     public long MaxStreamLength
     {
-        get => this.maxStreamLength;
+        get
+        {
+            return this.maxStreamLength;
+        }
+
         set
         {
             this.maxStreamLength = value;
@@ -68,7 +76,11 @@ public partial record ConnectionAgreement
     [Key(3)]
     public int StreamBufferSize
     {
-        get => this.streamBufferSize;
+        get
+        {
+            return this.streamBufferSize;
+        }
+
         set
         {
             this.streamBufferSize = value;

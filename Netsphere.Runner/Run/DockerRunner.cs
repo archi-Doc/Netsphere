@@ -27,36 +27,6 @@ internal class DockerRunner
         return new DockerRunner(client, logger, options);
     }
 
-    internal static bool MatchesImage(string image, string requestedImage)
-    {
-        if (string.IsNullOrEmpty(requestedImage))
-        {
-            return false;
-        }
-
-        if (string.Equals(image, requestedImage, StringComparison.Ordinal))
-        {
-            return true;
-        }
-
-        // An untagged repository matches its tags/digests, but never another repository with the same prefix.
-        if (requestedImage.Contains('@') || requestedImage.LastIndexOf(':') > requestedImage.LastIndexOf('/'))
-        {
-            return false;
-        }
-
-        return image.StartsWith(requestedImage + ":", StringComparison.Ordinal) ||
-            image.StartsWith(requestedImage + "@", StringComparison.Ordinal);
-    }
-
-    internal static (string Image, string Tag) SplitImageReference(string image)
-    {
-        var separator = image.LastIndexOf(':');
-        return !image.Contains('@') && separator > image.LastIndexOf('/')
-            ? (image.Substring(0, separator), image.Substring(separator + 1))
-            : (image, string.Empty);
-    }
-
     private DockerRunner(DockerClient client, ILogger logger, RunOptions options)
     {
         this.client = client;
@@ -219,6 +189,36 @@ internal class DockerRunner
             }
         }
     }*/
+
+    internal static bool MatchesImage(string image, string requestedImage)
+    {
+        if (string.IsNullOrEmpty(requestedImage))
+        {
+            return false;
+        }
+
+        if (string.Equals(image, requestedImage, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // An untagged repository matches its tags/digests, but never another repository with the same prefix.
+        if (requestedImage.Contains('@') || requestedImage.LastIndexOf(':') > requestedImage.LastIndexOf('/'))
+        {
+            return false;
+        }
+
+        return image.StartsWith(requestedImage + ":", StringComparison.Ordinal) ||
+            image.StartsWith(requestedImage + "@", StringComparison.Ordinal);
+    }
+
+    internal static (string Image, string Tag) SplitImageReference(string image)
+    {
+        var separator = image.LastIndexOf(':');
+        return !image.Contains('@') && separator > image.LastIndexOf('/')
+            ? (image.Substring(0, separator), image.Substring(separator + 1))
+            : (image, string.Empty);
+    }
 
     private readonly DockerClient client;
     private readonly ILogger logger;

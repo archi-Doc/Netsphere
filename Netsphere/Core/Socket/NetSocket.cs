@@ -14,10 +14,6 @@ namespace Netsphere.Core;
 /// </summary>
 public sealed class NetSocket
 {
-    private const int ReceiveTimeout = 100;
-    private const int SendBufferSize = 1 * 1024 * 1024;
-    private const int ReceiveBufferSize = 4 * 1024 * 1024;
-
     private class RecvCore : ThreadCore
     {
         public static void Process(object? parameter)
@@ -104,6 +100,10 @@ public sealed class NetSocket
 #pragma warning disable SA1401 // Fields should be private
     internal volatile UdpClient? UnsafeUdpClient;
 #pragma warning restore SA1401 // Fields should be private
+
+    private const int ReceiveTimeout = 100;
+    private const int SendBufferSize = 1 * 1024 * 1024;
+    private const int ReceiveBufferSize = 4 * 1024 * 1024;
 
     private readonly NetTerminal netTerminal;
     private readonly Lock lifecycleLock = new();

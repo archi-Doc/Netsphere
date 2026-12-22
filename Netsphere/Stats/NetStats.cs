@@ -137,9 +137,9 @@ public sealed partial class NetStats
     {
         if (this.OutboundPort.TryGet(out var port, out _))
         {
-            return (port == this.netBase.NetOptions.Port && this.netBase.IsPortNumberSpecified) ?
-                NodeType.Direct :
-                NodeType.Cone;
+            return (port == this.netBase.NetOptions.Port && this.netBase.IsPortNumberSpecified)
+                ? NodeType.Direct
+                : NodeType.Cone;
         }
         else if (this.OutboundPort.IsInconsistent)
         {

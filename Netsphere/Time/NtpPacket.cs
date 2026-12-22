@@ -62,14 +62,14 @@ public class NtpPacket
 
         var seconds = (uint)(dateTime - compensatingDatetime).TotalSeconds;
         var secondsFraction = (uint)((ntpStandardTick % 1000) * CompensatingRate32 / 1000);
-        return (long)((ulong)seconds << 32 | secondsFraction);
+        return (long)(((ulong)seconds << 32) | secondsFraction);
     }
 
     public int LeapIndicator
-        => this.PacketData[0] >> 6 & 0x03;
+        => (this.PacketData[0] >> 6) & 0x03;
 
     public int Version
-        => this.PacketData[0] >> 3 & 0x07;
+        => (this.PacketData[0] >> 3) & 0x07;
 
     public int Mode
         => this.PacketData[0] & 0x07;

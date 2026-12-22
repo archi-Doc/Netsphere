@@ -63,6 +63,39 @@ public partial record struct ResponseChannel<TResponse> : IResponseChannelIntern
         this.ResponseDelegate = responseDelegate;
     }
 
+    static void ITinyhandSerializable<ResponseChannel<TResponse>>.Serialize(ref TinyhandWriter writer, scoped ref ResponseChannel<TResponse> v, TinyhandSerializerOptions options)
+    {
+        if (!v.IsValueSet)
+        {
+            writer.WriteNil();
+            return;
+        }
+
+        TinyhandSerializer.Serialize<TResponse>(ref writer, v.Value!, options);
+    }
+
+    static unsafe void ITinyhandSerializable<ResponseChannel<TResponse>>.Deserialize(ref TinyhandReader reader, scoped ref ResponseChannel<TResponse> v, TinyhandSerializerOptions options)
+    {
+        if (reader.TryReadNil())
+        {
+            v.Value = default;
+            v.IsValueSet = false;
+            return;
+        }
+
+        v.Value = TinyhandSerializer.Deserialize<TResponse>(ref reader, options);
+        v.IsValueSet = true;
+    }
+
+    static void ITinyhandReconstructable<ResponseChannel<TResponse>>.Reconstruct([NotNull] scoped ref ResponseChannel<TResponse> v, TinyhandSerializerOptions options)
+    {
+    }
+
+    static ResponseChannel<TResponse> ITinyhandCloneable<ResponseChannel<TResponse>>.Clone(scoped ref ResponseChannel<TResponse> v, TinyhandSerializerOptions options)
+    {
+        return new(TinyhandSerializer.Clone(v.Value), v.IsValueSet, v.ResponseDelegate);
+    }
+
     /// <summary>
     /// Sets the response value before the synchronous service handler returns.
     /// </summary>
@@ -119,38 +152,5 @@ public partial record struct ResponseChannel<TResponse> : IResponseChannelIntern
     void IResponseChannelInternal.Invoke(NetResult result)
     {
         this.ResponseDelegate?.Invoke(result, default);
-    }
-
-    static void ITinyhandSerializable<ResponseChannel<TResponse>>.Serialize(ref TinyhandWriter writer, scoped ref ResponseChannel<TResponse> v, TinyhandSerializerOptions options)
-    {
-        if (!v.IsValueSet)
-        {
-            writer.WriteNil();
-            return;
-        }
-
-        TinyhandSerializer.Serialize<TResponse>(ref writer, v.Value!, options);
-    }
-
-    static unsafe void ITinyhandSerializable<ResponseChannel<TResponse>>.Deserialize(ref TinyhandReader reader, scoped ref ResponseChannel<TResponse> v, TinyhandSerializerOptions options)
-    {
-        if (reader.TryReadNil())
-        {
-            v.Value = default;
-            v.IsValueSet = false;
-            return;
-        }
-
-        v.Value = TinyhandSerializer.Deserialize<TResponse>(ref reader, options);
-        v.IsValueSet = true;
-    }
-
-    static void ITinyhandReconstructable<ResponseChannel<TResponse>>.Reconstruct([NotNull] scoped ref ResponseChannel<TResponse> v, TinyhandSerializerOptions options)
-    {
-    }
-
-    static ResponseChannel<TResponse> ITinyhandCloneable<ResponseChannel<TResponse>>.Clone(scoped ref ResponseChannel<TResponse> v, TinyhandSerializerOptions options)
-    {
-        return new(TinyhandSerializer.Clone(v.Value), v.IsValueSet, v.ResponseDelegate);
     }
 }

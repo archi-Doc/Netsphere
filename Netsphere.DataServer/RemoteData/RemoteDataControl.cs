@@ -11,8 +11,9 @@ public class RemoteDataControl
     public RemoteDataControl(UnitOptions unitOptions, ILogger<RemoteDataControl> logger)
     {
         this.logger = logger;
-        this.baseDirectory = string.IsNullOrEmpty(unitOptions.DataDirectory) ?
-            unitOptions.ProgramDirectory : unitOptions.DataDirectory;
+        this.baseDirectory = string.IsNullOrEmpty(unitOptions.DataDirectory)
+            ? unitOptions.ProgramDirectory
+            : unitOptions.DataDirectory;
         this.limitAreement = new ConnectionAgreement() with
         {
             MaxStreamLength = 100_000_000,
