@@ -88,11 +88,11 @@ public partial class NetNode : IStringConvertible<NetNode>, IValidatable, IEquat
         return TryParse(source, out instance, out read, conversionOptions);
     }
 
-    public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out NetNode instance, out int read, IConversionOptions? conversionOptions = default)
+    public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out NetNode instance, out int charsRead, IConversionOptions? conversionOptions = default)
     {// Ip address (public key)
         source = source.Trim();
         instance = default;
-        read = 0;
+        charsRead = 0;
 
         var index = source.IndexOf('(');
         if (index < 0)
@@ -121,7 +121,7 @@ public partial class NetNode : IStringConvertible<NetNode>, IValidatable, IEquat
         }
 
         instance = new(address, publicKey);
-        read = index2 + 1;
+        charsRead = index2 + 1;
         return true;
     }
 
@@ -131,29 +131,29 @@ public partial class NetNode : IStringConvertible<NetNode>, IValidatable, IEquat
     public int GetStringLength()
         => this.Address.GetStringLength() + this.PublicKey.GetStringLength();
 
-    public bool TryFormat(Span<char> destination, out int written, IConversionOptions? conversionOptions = default)
+    public bool TryFormat(Span<char> destination, out int charsWritten, IConversionOptions? conversionOptions = default)
     {
         var span = destination;
-        written = 0;
-        if (!this.Address.TryFormat(span, out written))
+        charsWritten = 0;
+        if (!this.Address.TryFormat(span, out charsWritten))
         {
             return false;
         }
         else
         {
-            span = span.Slice(written);
+            span = span.Slice(charsWritten);
         }
 
-        if (!this.PublicKey.TryFormat(span, out written))
+        if (!this.PublicKey.TryFormat(span, out charsWritten))
         {
             return false;
         }
         else
         {
-            span = span.Slice(written);
+            span = span.Slice(charsWritten);
         }
 
-        written = destination.Length - span.Length;
+        charsWritten = destination.Length - span.Length;
         return true;
     }
 

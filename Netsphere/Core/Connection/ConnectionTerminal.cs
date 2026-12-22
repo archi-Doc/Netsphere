@@ -17,8 +17,6 @@ namespace Netsphere;
 /// </summary>
 public class ConnectionTerminal
 {// ConnectionStateCode: Open -> Closed -> Disposed
-    private static readonly long AdditionalServerMics = Mics.FromSeconds(1);
-
     public ConnectionTerminal(IServiceProvider serviceProvider, NetTerminal netTerminal)
     {
         this.ServiceProvider = serviceProvider;
@@ -54,6 +52,9 @@ public class ConnectionTerminal
 
     // lock (this.CongestionControlList)
     internal UnorderedLinkedList<ICongestionControl> CongestionControlList = new();
+
+    private static readonly long AdditionalServerMics = Mics.FromSeconds(1);
+
     private long lastCongestionControlMics;
 
     private readonly PacketTerminal packetTerminal;

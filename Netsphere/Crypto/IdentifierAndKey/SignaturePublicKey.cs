@@ -39,15 +39,15 @@ public readonly partial struct SignaturePublicKey : IValidatable, IEquatable<Sig
 
     #region TypeSpecific
 
-    public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out SignaturePublicKey publicKey, out int read, IConversionOptions? conversionOptions = default)
+    public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out SignaturePublicKey publicKey, out int charsRead, IConversionOptions? conversionOptions = default)
     {
         Span<byte> keyAndChecksum = stackalloc byte[SeedKeyHelper.PublicKeyAndChecksumSize];
-        if (SeedKeyHelper.TryParsePublicKey(KeyOrientation.Signature, source, keyAndChecksum, out read))
+        if (SeedKeyHelper.TryParsePublicKey(KeyOrientation.Signature, source, keyAndChecksum, out charsRead))
         {
             publicKey = new(keyAndChecksum);
             return true;
         }
-        else if (read > 0 && conversionOptions?.GetOption<Alias>() is { } aliasOption && aliasOption.TryGetPublicKeyFromAlias(source.Slice(0, read), out publicKey))
+        else if (charsRead > 0 && conversionOptions?.GetOption<Alias>() is { } aliasOption && aliasOption.TryGetPublicKeyFromAlias(source.Slice(0, charsRead), out publicKey))
         {
             return true;
         }
@@ -90,23 +90,23 @@ public readonly partial struct SignaturePublicKey : IValidatable, IEquatable<Sig
         }
     }
 
-    public bool TryFormat(Span<char> destination, out int written, IConversionOptions? conversionOptions = default)
+    public bool TryFormat(Span<char> destination, out int charsWritten, IConversionOptions? conversionOptions = default)
     {
         if (conversionOptions?.GetOption<Alias>() is { } aliasOption && aliasOption.TryGetAliasFromPublicKey(this, out var alias))
         {
             if (destination.Length < alias.Length)
             {
-                written = 0;
+                charsWritten = 0;
                 return false;
             }
 
             alias.CopyTo(destination);
-            written = alias.Length;
+            charsWritten = alias.Length;
             return true;
         }
         else
         {
-            return SeedKeyHelper.TryFormatPublicKey(Identifier, this.AsSpan(), destination, out written);
+            return SeedKeyHelper.TryFormatPublicKey(Identifier, this.AsSpan(), destination, out charsWritten);
         }
     }
 

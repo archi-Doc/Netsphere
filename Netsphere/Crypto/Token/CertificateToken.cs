@@ -59,8 +59,8 @@ public partial class CertificateToken<T> : ISignAndVerify, IEquatable<Certificat
 
     #endregion
 
-    public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out CertificateToken<T> token, out int read, IConversionOptions? conversionOptions = default)
-        => TokenHelper.TryParse(Identifier, source, out token, out read, conversionOptions);
+    public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out CertificateToken<T> token, out int charsRead, IConversionOptions? conversionOptions = default)
+        => TokenHelper.TryParse(Identifier, source, out token, out charsRead, conversionOptions);
 
     public bool Validate()
     {
@@ -95,6 +95,6 @@ public partial class CertificateToken<T> : ISignAndVerify, IEquatable<Certificat
     public int GetStringLength()
         => TokenHelper.CalculateMaxStringLength(this); // The target has no fixed size, so MaxStringLength is not an upper bound.
 
-    public bool TryFormat(Span<char> destination, out int written, IConversionOptions? conversionOptions = default)
-        => TokenHelper.TryFormat(this, Identifier, destination, out written, conversionOptions);
+    public bool TryFormat(Span<char> destination, out int charsWritten, IConversionOptions? conversionOptions = default)
+        => TokenHelper.TryFormat(this, Identifier, destination, out charsWritten, conversionOptions);
 }

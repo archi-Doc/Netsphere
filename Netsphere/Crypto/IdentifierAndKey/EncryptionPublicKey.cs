@@ -39,10 +39,10 @@ public readonly partial struct EncryptionPublicKey : IValidatable, IEquatable<En
 
     #region TypeSpecific
 
-    public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out EncryptionPublicKey publicKey, out int read, IConversionOptions? conversionOptions = default)
+    public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out EncryptionPublicKey publicKey, out int charsRead, IConversionOptions? conversionOptions = default)
     {
         Span<byte> keyAndChecksum = stackalloc byte[SeedKeyHelper.PublicKeyAndChecksumSize];
-        if (SeedKeyHelper.TryParsePublicKey(KeyOrientation.Encryption, source, keyAndChecksum, out read))
+        if (SeedKeyHelper.TryParsePublicKey(KeyOrientation.Encryption, source, keyAndChecksum, out charsRead))
         {
             publicKey = new(keyAndChecksum);
             return true;
@@ -57,8 +57,8 @@ public readonly partial struct EncryptionPublicKey : IValidatable, IEquatable<En
     public int GetStringLength()
         => SeedKeyHelper.PublicKeyLengthInBase64;
 
-    public bool TryFormat(Span<char> destination, out int written, IConversionOptions? conversionOptions = default)
-        => SeedKeyHelper.TryFormatPublicKey(Identifier, this.AsSpan(), destination, out written);
+    public bool TryFormat(Span<char> destination, out int charsWritten, IConversionOptions? conversionOptions = default)
+        => SeedKeyHelper.TryFormatPublicKey(Identifier, this.AsSpan(), destination, out charsWritten);
 
     public bool TryFormatWithoutBracket(Span<char> destination, out int written)
         => SeedKeyHelper.TryFormatPublicKeyWithoutBracket(this.AsSpan(), destination, out written);

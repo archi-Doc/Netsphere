@@ -95,7 +95,7 @@ public class ServiceMethod
         }
         else
         {
-            serviceMethod.FullId = (ulong)serviceInterface.NetServiceAttribute.ServiceId << 32 | serviceMethod.MethodId;
+            serviceMethod.FullId = ((ulong)serviceInterface.NetServiceAttribute.ServiceId << 32) | serviceMethod.MethodId;
         }
 
         if (returnObject.Generics_Arguments.Length > 0)

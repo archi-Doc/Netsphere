@@ -177,10 +177,13 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         }
     }
 
+    public static int MaxStringLength
+        => (5 + 1) + (15 + 1 + 5) + (2 + 45 + 1 + 5); // RelayId:12345& IPv4:12345, [IPv6]:12345
+
     public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out NetAddress instance)
         => TryParse(source, out instance, out _);
 
-    public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out NetAddress instance, out int read, IConversionOptions? conversionOptions = default)
+    public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out NetAddress instance, out int charsRead, IConversionOptions? conversionOptions = default)
     {// 1.2.3.4:55, []:55, 1.2.3.4:55[]:55
         ushort port = 0;
         uint address4 = 0;
@@ -188,7 +191,7 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         ulong address6b = 0;
 
         instance = default;
-        read = 0;
+        charsRead = 0;
 
         source = source.Trim();
         if (source.Length == 0)
@@ -229,7 +232,7 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         }
 
         instance = new(relayId, address4, address6a, address6b, port);
-        read = initialLength - source.Length;
+        charsRead = initialLength - source.Length;
         return true;
     }
 
@@ -268,9 +271,6 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
     public bool IsValidIpv4AndIpv6 => this.Port != 0 && this.Address4 != 0 && (this.Address6A != 0 || this.Address6B != 0);
 
     public bool IsValid => this.Port != 0 && (this.Address4 != 0 || this.Address6A != 0 || this.Address6B != 0);
-
-    public static int MaxStringLength
-        => (5 + 1) + (15 + 1 + 5) + (2 + 45 + 1 + 5); // RelayId:12345& IPv4:12345, [IPv6]:12345
 
     public int GetStringLength()
     {
@@ -313,9 +313,9 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         return length;
     }
 
-    public bool TryFormat(Span<char> destination, out int written, IConversionOptions? conversionOptions = default)
+    public bool TryFormat(Span<char> destination, out int charsWritten, IConversionOptions? conversionOptions = default)
     {// 15 + 1 + 5, 45 + 1 + 5 + 2
-        written = 0;
+        charsWritten = 0;
         if (!this.IsValid)
         {
             return true;
@@ -324,12 +324,12 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         var span = destination;
         if (this.RelayId != 0)
         {
-            if (!this.RelayId.TryFormat(span, out written))
+            if (!this.RelayId.TryFormat(span, out charsWritten))
             {
                 return false;
             }
 
-            span = span.Slice(written);
+            span = span.Slice(charsWritten);
 
             if (span.Length == 0)
             {
@@ -357,12 +357,12 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
                     span = span.Slice(1);
                 }
 
-                if (!ipv4byte[i].TryFormat(span, out written))
+                if (!ipv4byte[i].TryFormat(span, out charsWritten))
                 {
                     return false;
                 }
 
-                span = span.Slice(written);
+                span = span.Slice(charsWritten);
             }
 
             if (span.Length == 0)
@@ -373,19 +373,19 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
             span[0] = ':';
             span = span.Slice(1);
 
-            if (!this.Port.TryFormat(span, out written))
+            if (!this.Port.TryFormat(span, out charsWritten))
             {
                 return false;
             }
 
-            span = span.Slice(written);
+            span = span.Slice(charsWritten);
         }
 
         if (this.IsValidIpv6)
         {
             if (span.Length == 0)
             {
-                written = 0;
+                charsWritten = 0;
                 return false;
             }
 
@@ -396,12 +396,12 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
             BitConverter.TryWriteBytes(ipv6byte, this.Address6A);
             BitConverter.TryWriteBytes(ipv6byte.Slice(sizeof(ulong)), this.Address6B);
             var ipv6 = new IPAddress(ipv6byte);
-            if (!ipv6.TryFormat(span, out written))
+            if (!ipv6.TryFormat(span, out charsWritten))
             {
                 return false;
             }
 
-            span = span.Slice(written);
+            span = span.Slice(charsWritten);
 
             if (span.Length < 2)
             {
@@ -412,15 +412,15 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
             span[1] = ':';
             span = span.Slice(2);
 
-            if (!this.Port.TryFormat(span, out written))
+            if (!this.Port.TryFormat(span, out charsWritten))
             {
                 return false;
             }
 
-            span = span.Slice(written);
+            span = span.Slice(charsWritten);
         }
 
-        written = destination.Length - span.Length;
+        charsWritten = destination.Length - span.Length;
         return true;
     }
 

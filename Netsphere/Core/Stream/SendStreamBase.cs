@@ -170,8 +170,9 @@ public abstract class SendStreamBase
                 result = NetResult.Success;
                 if (this.sentTask is { } sentTask)
                 {
-                    result = sentTask.IsCompletedSuccessfully ? sentTask.Result :
-                        await this.SendTransmission.Wait(sentTask, -1, cancellationToken).ConfigureAwait(false);
+                    result = sentTask.IsCompletedSuccessfully
+                        ? sentTask.Result
+                        : await this.SendTransmission.Wait(sentTask, -1, cancellationToken).ConfigureAwait(false);
                 }
 
                 return new(result);

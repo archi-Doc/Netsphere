@@ -570,26 +570,26 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         return new(NetResult.Success, response.DataId, response.Received);
     }
 
-    void IClientConnectionInternal.RpcSendAndReceive2(BytePool.RentedMemory data, ulong dataId, IResponseChannelInternal netUnion)
+    void IClientConnectionInternal.RpcSendAndReceive2(BytePool.RentedMemory data, ulong dataId, IResponseChannelInternal channel)
     {
         if (!this.IsActive)
         {
-            netUnion.Invoke(NetResult.Closed);
+            channel.Invoke(NetResult.Closed);
             return;
         }
 
         var sendTransmission = this.TryCreateSendTransmission(); // A Transmission that was not released because sending did not complete will be released when the Connection is closed or when ConnectionTerminal.Clean() is called.
         if (sendTransmission is null)
         {
-            netUnion.Invoke(NetResult.NoTransmission);
+            channel.Invoke(NetResult.NoTransmission);
             return;
         }
 
-        var receiveTransmission = this.TryCreateReceiveTransmission(sendTransmission.TransmissionId, default, netUnion);
+        var receiveTransmission = this.TryCreateReceiveTransmission(sendTransmission.TransmissionId, default, channel);
         if (receiveTransmission is null)
         {
             sendTransmission.Dispose();
-            netUnion.Invoke(NetResult.NoTransmission);
+            channel.Invoke(NetResult.NoTransmission);
             return;
         }
 

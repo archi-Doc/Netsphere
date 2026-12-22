@@ -638,9 +638,9 @@ Exit:
      // while replies arrive from a single address family. Key by the family that TryCreateEndpoint(PreferIpv6) selects, without the relay id.
         if (address.IsValidIpv4 && address.IsValidIpv6)
         {
-            return this.netTerminal.NetStats.IsIpv6Supported ?
-                new(0, 0, address.Address6A, address.Address6B, address.Port) :
-                new(0, address.Address4, 0, 0, address.Port);
+            return this.netTerminal.NetStats.IsIpv6Supported
+                ? new(0, 0, address.Address6A, address.Address6B, address.Port)
+                : new(0, address.Address4, 0, 0, address.Port);
         }
 
         return address.RelayId == 0 ? address : new(0, address);

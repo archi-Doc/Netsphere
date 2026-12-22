@@ -28,10 +28,10 @@ public readonly partial struct Identifier : IEquatable<Identifier>, IComparable<
 
     #region IStringConvertible
 
-    public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out Identifier identifier, out int read, IConversionOptions? conversionOptions = default)
+    public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out Identifier identifier, out int charsRead, IConversionOptions? conversionOptions = default)
     {// Base64(Length) or Alias(*)
-        read = SeedKeyHelper.CalculateStringLength(source);
-        if (read == SeedKeyHelper.RawPublicKeyLengthInBase64)
+        charsRead = SeedKeyHelper.CalculateStringLength(source);
+        if (charsRead == SeedKeyHelper.RawPublicKeyLengthInBase64)
         {// key
             Span<byte> keyAndChecksum = stackalloc byte[SeedKeyHelper.PublicKeyAndChecksumSize];
             if (FastBase64Url.TryDecode(source.Slice(0, SeedKeyHelper.RawPublicKeyLengthInBase64), keyAndChecksum, out _) &&
@@ -41,11 +41,11 @@ public readonly partial struct Identifier : IEquatable<Identifier>, IComparable<
                 return true;
             }
         }
-        else if (read > 0 && conversionOptions?.GetOption<Alias>() is { } alias && alias.TryGetIdentifierFromAlias(source.Slice(0, read), out identifier))
+        else if (charsRead > 0 && conversionOptions?.GetOption<Alias>() is { } alias && alias.TryGetIdentifierFromAlias(source.Slice(0, charsRead), out identifier))
         {
             return true;
         }
-        else if (read == 1 && source[0] == SeedKeyHelper.InvalidKey)
+        else if (charsRead == 1 && source[0] == SeedKeyHelper.InvalidKey)
         {
             identifier = default;
             return true;
@@ -69,23 +69,23 @@ public readonly partial struct Identifier : IEquatable<Identifier>, IComparable<
         }
     }
 
-    public bool TryFormat(Span<char> destination, out int written, IConversionOptions? conversionOptions = default)
+    public bool TryFormat(Span<char> destination, out int charsWritten, IConversionOptions? conversionOptions = default)
     {
         if (conversionOptions?.GetOption<Alias>() is { } aliasOption && aliasOption.TryGetAliasFromIdentifier(this, out var alias))
         {
             if (destination.Length < alias.Length)
             {
-                written = 0;
+                charsWritten = 0;
                 return false;
             }
 
             alias.CopyTo(destination);
-            written = alias.Length;
+            charsWritten = alias.Length;
             return true;
         }
         else
         {
-            return SeedKeyHelper.TryFormatPublicKeyWithoutBracket(this.AsSpan(), destination, out written);
+            return SeedKeyHelper.TryFormatPublicKeyWithoutBracket(this.AsSpan(), destination, out charsWritten);
         }
     }
 

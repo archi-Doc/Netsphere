@@ -49,7 +49,7 @@ public class NetBase : UnitBase, IUnitPreparable
 
     #endregion
 
-    public async Task PrepareAsync(UnitContext unitContext, CancellationToken cancellationTokene)
+    public async Task PrepareAsync(UnitContext unitContext, CancellationToken cancellationToken)
     {
         // Set port number
         this.IsPortNumberSpecified = this.NetOptions.Port >= NetConstants.MinPort &&

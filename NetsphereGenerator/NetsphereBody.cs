@@ -195,9 +195,10 @@ public class NetsphereBody : VisceralBody<NetsphereObject>
 
                     foreach (var method in y.ServiceMethods.Values)
                     {
-                        var decrement = method.ReturnKind == ServiceMethod.PayloadKind.SendStream ||
-                            method.ReturnKind == ServiceMethod.PayloadKind.SendStreamAndReceive ?
-                            1 : method.HasCancellationTokenParameter ? 1 : 0;
+                        var excludesLastParameter = method.ReturnKind == ServiceMethod.PayloadKind.SendStream ||
+                            method.ReturnKind == ServiceMethod.PayloadKind.SendStreamAndReceive ||
+                            method.HasCancellationTokenParameter;
+                        var decrement = excludesLastParameter ? 1 : 0;
                         if (method.GetParameterCount(decrement) > 1)
                         {
                             foreach (var registration in method.GetValueTupleTypeArgumentLists(decrement))

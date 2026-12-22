@@ -28,18 +28,6 @@ public class CubicCongestionControl : ICongestionControl
     private const int HystartMinEta = 4_000;
     private const int HystartMaxEta = 16_000;
 
-    private static ReadOnlySpan<byte> v =>
-    [
-        0, 54, 54, 54,  118, 118, 118, 118,
-        123,  129,  134,  138,  143,  147,  151,  156,
-        157,  161,  164,  168,  170,  173,  176,  179,
-        181,  185,  187,  190,  192,  194,  197,  199,
-        200,  202,  204,  206,  209,  211,  213,  215,
-        217,  219,  221,  222,  224,  225,  227,  229,
-        231,  232,  234,  236,  237,  239,  240,  242,
-        244,  245,  246,  248,  250,  251,  252,  254,
-    ];
-
     public static uint CubicRoot(ulong a)
     {
         var b = 64 - BitOperations.LeadingZeroCount(a);
@@ -96,6 +84,20 @@ public class CubicCongestionControl : ICongestionControl
             }
         }
     }
+
+    Lock ICongestionControl.SyncObject => this.lockObject;
+
+    private static ReadOnlySpan<byte> v =>
+    [
+        0, 54, 54, 54,  118, 118, 118, 118,
+        123,  129,  134,  138,  143,  147,  151,  156,
+        157,  161,  164,  168,  170,  173,  176,  179,
+        181,  185,  187,  190,  192,  194,  197,  199,
+        200,  202,  204,  206,  209,  211,  213,  215,
+        217,  219,  221,  222,  224,  225,  227,  229,
+        231,  232,  234,  236,  237,  239,  240,  242,
+        244,  245,  246,  248,  250,  251,  252,  254,
+    ];
 
     private readonly ILogger? logger;
 
@@ -190,8 +192,6 @@ public class CubicCongestionControl : ICongestionControl
             this.genesLossDetected.Enqueue(sendGene);
         }
     }
-
-    Lock ICongestionControl.SyncObject => this.lockObject;
 
     bool ICongestionControl.Process(NetSender netSender, long elapsedMics, double elapsedMilliseconds)
     {// lock (ConnectionTerminal.CongestionControlList)

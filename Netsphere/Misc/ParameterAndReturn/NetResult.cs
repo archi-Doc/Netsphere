@@ -39,7 +39,6 @@ public static class NetResultExtensions
 {
     extension(NetResult result)
     {
-
         public bool IsSuccess => (result == NetResult.Success) || (result == NetResult.Completed);
 
         public bool IsFailure => (result != NetResult.Success) && (result != NetResult.Completed);
