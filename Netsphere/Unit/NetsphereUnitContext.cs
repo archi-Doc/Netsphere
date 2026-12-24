@@ -43,7 +43,7 @@ internal class NetsphereUnitContext : INetsphereUnitContext, IUnitCustomContext
 
     private void AddNetService(ObjectTypeAndServiceDescriptor netService)
     {
-        if (!StaticNetService.TryGetNetObjectInfo(netService.ObjectType, out var netObjectInfo))
+        if (!StaticNetService.TryGetNetObjectInfo(netService.ObjectType, out _))
         {
             throw new InvalidOperationException("The specified NetService type is not registered.");
         }

@@ -4,7 +4,6 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
 using Netsphere.Core;
-using Netsphere.Stats;
 
 namespace Netsphere.Relay;
 
@@ -53,6 +52,9 @@ public partial class RelayAgent
 
     #region FieldAndProperty
 
+    /// <summary>
+    /// Gets the number of relays that this node currently provides.
+    /// </summary>
     public int NumberOfExchanges
     {
         get
@@ -78,6 +80,7 @@ public partial class RelayAgent
 
     #endregion
 
+    /// <inheritdoc/>
     public override string ToString()
     {
         var sb = new StringBuilder();
@@ -153,6 +156,12 @@ public partial class RelayAgent
         return RelayResult.Success;
     }
 
+    /// <summary>
+    /// Adds relay points to a relay that this node provides, for example after a payment. The total is limited to <see cref="IRelayControl.DefaultMaxRelayPoint"/>.
+    /// </summary>
+    /// <param name="relayId">The inner or the outer relay id.</param>
+    /// <param name="relayPoint">The number of points to add, or a negative number to subtract points.</param>
+    /// <returns>The change that was applied, or zero if the relay does not exist.</returns>
     public long AddRelayPoint(RelayId relayId, long relayPoint)
     {
         using (this.items.LockObject.EnterScope())
@@ -177,6 +186,9 @@ public partial class RelayAgent
         }
     }
 
+    /// <summary>
+    /// Removes relays that are not used any more. The library calls this method periodically.
+    /// </summary>
     public void Clean()
     {
         if (Mics.FastSystem - this.lastCleanMics < CleanIntervalMics)

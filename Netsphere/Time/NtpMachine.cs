@@ -1,6 +1,5 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System;
 using Netsphere.Misc;
 
 namespace Netsphere.Machines;
@@ -13,6 +12,13 @@ public partial class NtpMachine : Machine
 {
     private const string TimestampFormat = "MM-dd HH:mm:ss.fff K";
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="NtpMachine"/> class. The service provider creates it.
+    /// </summary>
+    /// <param name="logger">The logger.</param>
+    /// <param name="netBase">The options and keys of this node.</param>
+    /// <param name="netUnit">The network unit.</param>
+    /// <param name="ntpCorrection">The correction to update.</param>
     public NtpMachine(ILogger<NtpMachine> logger, NetBase netBase, NetUnit netUnit, NtpCorrection ntpCorrection)
     {
         this.logger = logger;
@@ -23,10 +29,21 @@ public partial class NtpMachine : Machine
         this.DefaultInterval = TimeSpan.FromSeconds(5);
     }
 
+    /// <summary>
+    /// Gets the options and keys of this node.
+    /// </summary>
     public NetBase NetBase { get; }
 
+    /// <summary>
+    /// Gets the network unit.
+    /// </summary>
     public NetUnit NetUnit { get; }
 
+    /// <summary>
+    /// Corrects the clock once an hour.
+    /// </summary>
+    /// <param name="parameter">The state parameter.</param>
+    /// <returns>The state result.</returns>
     [StateMethod(0)]
     protected async Task<StateResult> Initial(StateParameter parameter)
     {
@@ -65,6 +82,11 @@ public partial class NtpMachine : Machine
         return StateResult.Continue;
     }
 
+    /// <summary>
+    /// Waits until a server answers after all servers have failed.
+    /// </summary>
+    /// <param name="parameter">The state parameter.</param>
+    /// <returns>The state result.</returns>
     [StateMethod]
     protected async Task<StateResult> SafeHoldMode(StateParameter parameter)
     {

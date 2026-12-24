@@ -1,9 +1,7 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
-using Arc.Collections;
 
 namespace Netsphere.Core;
 
@@ -28,6 +26,11 @@ public class CubicCongestionControl : ICongestionControl
     private const int HystartMinEta = 4_000;
     private const int HystartMaxEta = 16_000;
 
+    /// <summary>
+    /// Calculates an approximate cubic root.
+    /// </summary>
+    /// <param name="a">The value.</param>
+    /// <returns>The cubic root.</returns>
     public static uint CubicRoot(ulong a)
     {
         var b = 64 - BitOperations.LeadingZeroCount(a);
@@ -44,6 +47,10 @@ public class CubicCongestionControl : ICongestionControl
         return x;
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="CubicCongestionControl"/> class. The library creates it.
+    /// </summary>
+    /// <param name="connection">The connection.</param>
     public CubicCongestionControl(Connection connection)
     {
         this.Connection = connection;
@@ -61,14 +68,26 @@ public class CubicCongestionControl : ICongestionControl
 
     #region FieldAndProperty
 
+    /// <summary>
+    /// Gets or sets the connection.
+    /// </summary>
     public Connection Connection { get; set; }
 
+    /// <summary>
+    /// Gets the number of packets that were sent but not acknowledged yet.
+    /// </summary>
     public int NumberInFlight
         => this.genesInFlight.Count;
 
+    /// <summary>
+    /// Gets a value indicating whether the send window is full.
+    /// </summary>
     public bool IsCongested
         => this.genesInFlight.Count >= this.capacityInt;
 
+    /// <summary>
+    /// Gets the approximate ratio of packets that had to be sent again.
+    /// </summary>
     public double FailureRatio
     {
         get
@@ -129,6 +148,9 @@ public class CubicCongestionControl : ICongestionControl
     private long epochStart;
     private double lastMaxCwnd;
     private long refractoryMics;
+    private long brakeMics; // When the brake was last applied.
+    private long resendMics; // When the last round of timeout retransmissions started.
+    private bool acknowledged = true; // Whether a gene has been acknowledged since the window was last reduced.
     private uint deliverySuccess;
     private uint deliveryFailure;
     private double positiveFactor;
@@ -167,7 +189,12 @@ public class CubicCongestionControl : ICongestionControl
             if (ack && sendGene.Node is not null)
             {
                 this.ackCount++;
+                this.acknowledged = true;
                 this.ReportDeliverySuccess();
+                if (sendGene.CurrentState == SendGene.State.Sent)
+                {
+                    this.Connection.ResetTaichi();
+                }
             }
 
             if (sendGene.Node is UnorderedLinkedList<SendGene>.Node node)
@@ -283,11 +310,6 @@ public class CubicCongestionControl : ICongestionControl
         var failureRatio = this.FailureRatio;
         if (failureRatio > BrakeThreshold)
         {
-            if (this.negativeFactor > this.positiveFactor)
-            {
-                this.Connection.DoubleTaichi();
-            }
-
             if (NetConstants.LogLowLevelNet)
             {
                 this.logger?.GetWriter(LogLevel.Debug)?.Write($"Brake: {this.Connection.Taichi},{failureRatio:F3}");
@@ -302,11 +324,6 @@ public class CubicCongestionControl : ICongestionControl
         {
             // Console.WriteLine($"+{this.positiveFactor:F3} -{this.negativeFactor:F3} : {failureFactor:F3} power {this.power:F3}");
 
-            if (this.positiveFactor >= 2d)
-            {
-                this.Connection.ResetTaichi();
-            }
-
             this.positiveFactor *= this.power;
             this.negativeFactor *= this.power;
         }
@@ -314,8 +331,14 @@ public class CubicCongestionControl : ICongestionControl
 
     private void Brake()
     {
-        this.refractoryMics = Mics.FastSystem + this.Connection.SmoothedRtt;
+        this.brakeMics = Mics.FastSystem;
+        this.refractoryMics = this.brakeMics + this.Connection.SmoothedRtt;
+        if (!this.acknowledged)
+        {// Nothing has been acknowledged since the last reduction. This is the same interruption, and the retransmission interval already limits the traffic.
+            return;
+        }
 
+        this.acknowledged = false;
         this.epochStart = 0;
         if (this.cwnd < this.lastMaxCwnd)
         {// Fast convergence
@@ -373,17 +396,37 @@ public class CubicCongestionControl : ICongestionControl
             }
         }
 
-        var timeout = this.Connection.TaichiTimeout;
+        var currentMics = Mics.FastSystem;
+        var timeout = this.Connection.RetransmissionTimeout;
+        var taichiTimeout = this.Connection.TaichiTimeout;
         while (resendCapacity > 0 && netSender.CanSend && this.genesInFlight.First is { } firstNode)
         {// Retransmission. (Do not check IsCongested, as it causes Genes in-flight to be stuck and stops transmission)
             gene = firstNode.Value;
-            if (Mics.FastSystem < (gene.SentMics + timeout) || !gene.CanResend)
+            if (!gene.CanResend)
             {
                 break;
             }
 
+            // A round continues until every gene sent before it has been resent, even though the interval to the next round has already been extended.
+            // Otherwise each round would resend only a few genes, and the first gene, without which the peer ignores the others, might not get its turn.
+            var elapsedMics = currentMics - gene.SentMics;
+            if (gene.SentMics >= this.resendMics || elapsedMics < timeout)
+            {
+                if (elapsedMics < taichiTimeout)
+                {
+                    break;
+                }
+
+                this.resendMics = currentMics;
+                this.Connection.DoubleTaichi();
+            }
+
             resendCapacity--;
-            this.ReportDeliveryFailure();
+            if (this.brakeMics < this.resendMics)
+            {// A round is a single loss event.
+                this.ReportDeliveryFailure();
+            }
+
             if (NetConstants.LogLowLevelNet)
             {
                 this.logger?.GetWriter(LogLevel.Debug)?.Write($"Resend(timeout2): {gene.GeneSerial}/{gene.SendTransmission.GeneSerialMax} ({this.Connection.IsClient}) {gene.SendTransmission.Connection.RetransmissionTimeout} mics");

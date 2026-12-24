@@ -9,7 +9,13 @@ namespace Netsphere.Stats;
 /// <param name="Address">The returned IP address, or null if the query failed.</param>
 public record struct AddressQueryResult(string? Uri, IPAddress? Address)
 {
+    /// <summary>
+    /// Gets a value indicating whether the query returned an IPv4 address.
+    /// </summary>
     public bool IsValidIpv4 => this.Address?.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork;
 
+    /// <summary>
+    /// Gets a value indicating whether the query returned an IPv6 address.
+    /// </summary>
     public bool IsValidIpv6 => this.Address?.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6;
 }

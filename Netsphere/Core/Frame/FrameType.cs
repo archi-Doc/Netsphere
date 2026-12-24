@@ -7,11 +7,34 @@ namespace Netsphere.Packet;
 /// </summary>
 public enum FrameType : ushort
 {
+    /// <summary>
+    /// Closes the connection.
+    /// </summary>
     Close,
+
+    /// <summary>
+    /// Acknowledges received genes.
+    /// </summary>
     Ack,
+
+    /// <summary>
+    /// Carries the first gene (packet) of a transmission.
+    /// </summary>
     FirstGene,
+
+    /// <summary>
+    /// Carries a following gene of a transmission.
+    /// </summary>
     FollowingGene,
+
+    /// <summary>
+    /// Asks how much data of a stream the peer can receive.
+    /// </summary>
     Knock,
+
+    /// <summary>
+    /// Answers <see cref="Knock"/>.
+    /// </summary>
     KnockResponse,
     // Stream,
 }

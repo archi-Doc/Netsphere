@@ -13,11 +13,21 @@ namespace Netsphere;
 /// </summary>
 public static class Time
 {
+    /// <summary>
+    /// The factor that converts a <see cref="Stopwatch"/> timestamp to ticks.
+    /// </summary>
     public static readonly double TimestampToTicks;
+
+    /// <summary>
+    /// The factor that converts microseconds to ticks.
+    /// </summary>
     public static readonly double MicsToTicks;
     private static readonly long FixedTimestamp; // Fixed timestamp at application startup.
     private static readonly DateTime FixedUtcNow; // Fixed DateTime at application startup.
 
+    /// <summary>
+    /// Initializes the clocks. It runs automatically when the library is loaded.
+    /// </summary>
     [ModuleInitializer]
     public static void Initialize()
     {
@@ -73,12 +83,19 @@ public static class Time
             return utcNow;
         }
 
-        var result = TimeCorrection.GetCorrectedMics(out var mics);
+        TimeCorrection.GetCorrectedMics(out var mics);
         return new DateTime(mics * TimeSpan.TicksPerMicrosecond);
     }
 
+    /// <summary>
+    /// Sets the correction used by <see cref="GetCorrected()"/> and <see cref="Mics.GetCorrected()"/>. <see cref="Netsphere.Misc.NtpCorrection"/> calls this method after its first measurement.
+    /// </summary>
+    /// <param name="ntpCorrection">The correction.</param>
     public static void SetNtpCorrection(NtpCorrection ntpCorrection)
         => NtpCorrection = ntpCorrection;
 
+    /// <summary>
+    /// Gets the correction used by <see cref="GetCorrected()"/>, or <see langword="null"/>.
+    /// </summary>
     public static NtpCorrection? NtpCorrection { get; private set; }
 }

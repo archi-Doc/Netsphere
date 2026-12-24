@@ -2,12 +2,11 @@
 
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
-using System.Threading;
 
 namespace Netsphere.Relay;
 
 /// <summary>
-/// Manages an ordered chain of relays and its encryption keys.
+/// Represents a chain of relays between this node and other nodes, which hides the address of this node from them.
 /// </summary>
 public class RelayCircuit
 {
@@ -15,6 +14,11 @@ public class RelayCircuit
     private const int MaxIncomingSerialRelays = 1;
     private static readonly long PingIntervalMics = Mics.FromSeconds(60);
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="RelayCircuit"/> class. Use <see cref="NetTerminal.IncomingCircuit"/> or <see cref="NetTerminal.OutgoingCircuit"/> instead of creating an instance.
+    /// </summary>
+    /// <param name="netTerminal">The owner.</param>
+    /// <param name="incoming"><see langword="true"/> for an incoming circuit.</param>
     public RelayCircuit(NetTerminal netTerminal, bool incoming)
     {
         this.netTerminal = netTerminal;
@@ -25,15 +29,30 @@ public class RelayCircuit
 
     #region FieldAndProperty
 
+    /// <summary>
+    /// Gets or sets a value indicating whether other nodes may ask for the direct address of this node. The feature is currently disabled in the library.
+    /// </summary>
     public bool AllowOpenSesami { get; set; }
 
+    /// <summary>
+    /// Gets or sets a value indicating whether nodes to which this node has not connected can reach it through the relay. Set it to <see langword="true"/> before <see cref="NewAssignRelayBlock()"/> to accept connections through an incoming circuit.
+    /// </summary>
     public bool AllowUnknownIncoming { get; set; }
 
+    /// <summary>
+    /// Gets the number of relays in the circuit.
+    /// </summary>
     public int NumberOfRelays
         => this.relayKey.NumberOfRelays;
 
+    /// <summary>
+    /// Gets a value indicating whether other nodes use this circuit to reach this node. Otherwise this node uses it to connect to others.
+    /// </summary>
     public bool IsIncoming { get; }
 
+    /// <summary>
+    /// Gets the kind of the circuit as text, for logs.
+    /// </summary>
     public string KindText => this.IsIncoming switch
     {
         true => "Incoming",
@@ -53,9 +72,18 @@ public class RelayCircuit
 
     #endregion
 
+    /// <summary>
+    /// Creates a request for a relay with new key material. Sign it as <see cref="Netsphere.Crypto.CertificateToken{T}"/>, send it to the relay node, and pass the response to <see cref="AddRelay"/>.
+    /// </summary>
+    /// <returns>The request.</returns>
     public AssignRelayBlock NewAssignRelayBlock()
         => new(this.AllowOpenSesami, this.AllowUnknownIncoming);
 
+    /// <summary>
+    /// Gets the address of the outermost relay, including the relay id. For an incoming circuit, other nodes connect to this address with the public key of this node.
+    /// </summary>
+    /// <param name="netAddress">The address.</param>
+    /// <returns><see langword="false"/> if the circuit has no relay.</returns>
     public bool TryGetOutermostAddress([MaybeNullWhen(false)] out NetAddress netAddress)
     {
         using (this.relayNodes.LockObject.EnterScope())
@@ -73,6 +101,14 @@ public class RelayCircuit
         }
     }
 
+    /// <summary>
+    /// Adds a relay to the end of the circuit.
+    /// </summary>
+    /// <param name="assignRelayBlock">The request created by <see cref="NewAssignRelayBlock()"/>.</param>
+    /// <param name="assignRelayResponse">The response of the relay node.</param>
+    /// <param name="clientConnection">The connection to the relay node, created by <see cref="NetTerminal.ConnectForRelay"/>. The circuit holds its own reference, so the caller disposes the connection once after this method. The circuit is closed if the connection is closed.</param>
+    /// <returns>The result. The whole circuit is closed if the previous relay could not be extended.</returns>
+    /// <remarks>An outgoing circuit can have up to five relays, and an incoming circuit one relay.</remarks>
     public async Task<RelayResult> AddRelay(AssignRelayBlock assignRelayBlock, AssignRelayResponse assignRelayResponse, ClientConnection clientConnection)
     {
         if (assignRelayResponse.Result != RelayResult.Success)
@@ -224,6 +260,11 @@ public class RelayCircuit
         }
     }
 
+    /// <summary>
+    /// Keeps an incoming circuit open by sending a ping every 60 seconds. The library calls this method periodically.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <returns>A task that completes when the ping was answered or timed out.</returns>
     public async Task Maintain(CancellationToken cancellationToken)
     {
         if (this.NumberOfRelays > 0 && this.IsIncoming)
@@ -237,6 +278,10 @@ public class RelayCircuit
         }
     }
 
+    /// <summary>
+    /// Closes the circuit and all connections that use it.
+    /// </summary>
+    /// <returns>A task that completes when the circuit is closed.</returns>
     public async Task Close()
     {
         await this.mutationLock.WaitAsync().ConfigureAwait(false);
@@ -250,6 +295,12 @@ public class RelayCircuit
         }
     }
 
+    /// <summary>
+    /// Determines whether a relay can be added to the circuit.
+    /// </summary>
+    /// <param name="relayId">The inner relay id of the relay.</param>
+    /// <param name="endpoint">The endpoint of the relay node.</param>
+    /// <returns><see cref="RelayResult.Success"/>, or the reason why the relay cannot be added.</returns>
     public RelayResult CanAddRelay(RelayId relayId, NetEndpoint endpoint)
     {
         using (this.relayNodes.LockObject.EnterScope())
@@ -258,6 +309,10 @@ public class RelayCircuit
         }
     }
 
+    /// <summary>
+    /// Gets a description of the circuit for diagnostics. It contains the addresses of the relays.
+    /// </summary>
+    /// <returns>The description.</returns>
     public string UnsafeToString()
     {
         var sb = new StringBuilder();
@@ -273,6 +328,10 @@ public class RelayCircuit
         return sb.ToString();
     }
 
+    /// <summary>
+    /// Asks all relays for their state and gets a description for diagnostics. It contains the addresses of the relays.
+    /// </summary>
+    /// <returns>The description. Relays that did not answer are omitted.</returns>
     public async Task<string> UnsafeDetailedToString()
     {
         NetEndpoint[] endpointArray;

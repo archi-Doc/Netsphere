@@ -14,11 +14,20 @@ namespace Netsphere;
 public readonly record struct ConnectionAndService<TService>(NetResult Result, Connection? Connection, TService? Service) : IDisposable
     where TService : INetService
 {
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ConnectionAndService{TService}"/> struct for a failure.
+    /// </summary>
+    /// <param name="result">The reason of the failure.</param>
     public ConnectionAndService(NetResult result)
         : this(result, default, default)
     {
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ConnectionAndService{TService}"/> struct for a success.
+    /// </summary>
+    /// <param name="connection">The connection, which <see cref="Dispose"/> releases.</param>
+    /// <param name="service">The service proxy.</param>
     public ConnectionAndService(Connection connection, TService service)
         : this(NetResult.Success, connection, service)
     {

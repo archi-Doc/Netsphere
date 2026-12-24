@@ -10,6 +10,9 @@ namespace Netsphere.Misc;
 /// </summary>
 public class BenchTimer
 {
+    /// <summary>
+    /// Initializes a new instance of the <see cref="BenchTimer"/> class. Call <see cref="Start"/> to begin a measurement.
+    /// </summary>
     public BenchTimer()
     {
         this.frequencyR = 1.0d / (double)Stopwatch.Frequency;
@@ -59,6 +62,11 @@ public class BenchTimer
         return this.GetText(timestamp, caption);
     }
 
+    /// <summary>
+    /// Formats the recorded intervals.
+    /// </summary>
+    /// <param name="caption">A text placed before the result, or <see langword="null"/>.</param>
+    /// <returns>The average with the minimum and the maximum, in milliseconds.</returns>
     public string GetResult(string? caption = null)
     {
         if (this.records.Count == 0)

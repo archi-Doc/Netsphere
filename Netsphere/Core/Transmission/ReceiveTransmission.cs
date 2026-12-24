@@ -1,8 +1,6 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System;
 using System.Diagnostics;
-using Arc.Collections;
 using Netsphere.Packet;
 
 namespace Netsphere.Core;
@@ -56,6 +54,11 @@ internal sealed partial class ReceiveTransmission : IDisposable
     internal bool IsDisposed
         => this.Mode == NetTransmissionMode.Disposed;
 
+    /// <summary>
+    /// Gets the request stream that must be sent before the peer can respond to this transmission.
+    /// </summary>
+    internal SendTransmission? RequestStream { get; init; }
+
     internal NetResult Result
     {
         get
@@ -81,6 +84,9 @@ internal sealed partial class ReceiveTransmission : IDisposable
     private TaskCompletionSource<NetResponse>? receivedTcs;
     private IResponseChannelInternal? receivedNetUnion;
     private volatile int successiveReceivedPosition;
+    private int advertisedReceivePosition; // The last MaxReceivePosition reported to the sender of the stream.
+    private int readerPosition = int.MaxValue; // SuccessiveReceivedPosition that the waiting stream reader needs in order to continue.
+    private StreamSignal? readerSignal;
     private NetResult streamResult = NetResult.Closed; // Successful block receipt or the stream reader's result; other disposal is reported as Closed.
     private ReceiveGene? gene0; // Gene 0
     private ReceiveGene? gene1; // Gene 1
@@ -101,7 +107,7 @@ internal sealed partial class ReceiveTransmission : IDisposable
         }
     }
 
-    internal void DisposeTransmission()
+    internal void DisposeTransmission(NetResult result = NetResult.Closed)
     {
         if (this.IsDisposed)
         {
@@ -110,7 +116,7 @@ internal sealed partial class ReceiveTransmission : IDisposable
 
         using (this.lockObject.EnterScope())
         {
-            this.DisposeInternal();
+            this.DisposeInternal(result);
         }
     }
 
@@ -123,6 +129,7 @@ internal sealed partial class ReceiveTransmission : IDisposable
 
         this.streamResult = result;
         this.Mode = NetTransmissionMode.Disposed;
+        this.readerSignal?.Close();
         this.gene0?.Dispose();
         this.gene1?.Dispose();
         this.gene2?.Dispose();
@@ -148,6 +155,41 @@ internal sealed partial class ReceiveTransmission : IDisposable
             // Disposal may run while the connection's non-reentrant owner lock is held.
             // A callback is allowed to start another request on the same connection.
             QueueCallback(channel, result);
+        }
+    }
+
+    internal bool HasExpired(long currentMics, long timeoutMics)
+    {// using (Connection.receiveTransmissions.LockObject.EnterScope())
+        // True if neither the peer nor the local reader has made progress within the timeout.
+        if (currentMics < this.ReceivedOrDisposedMics + timeoutMics)
+        {
+            return false;
+        }
+
+        if (this.RequestStream is { } requestStream)
+        {// The peer responds after it has received the whole request, so wait from the last acknowledgement of the request, as long as an idle connection is retained.
+            return requestStream.IsDisposed &&
+                currentMics >= requestStream.AckedMics + Math.Max(timeoutMics, this.Connection.Agreement.MinimumConnectionRetentionMics);
+        }
+
+        using (this.lockObject.EnterScope())
+        {
+            if (this.Mode == NetTransmissionMode.Stream && this.genes is not null &&
+                this.readerPosition == int.MaxValue &&
+                this.genes.DataPositionListChain.StartPosition < this.successiveReceivedPosition)
+            {// The peer may have sent everything, and the local reader is still consuming the received data (it is not waiting for the peer).
+                return currentMics >= this.LastReadMics + NetConstants.MaxStreamReadStallMics;
+            }
+        }
+
+        return true;
+    }
+
+    internal int AdvertiseReceivePosition()
+    {// Gets MaxReceivePosition in order to report it to the sender.
+        using (this.lockObject.EnterScope())
+        {
+            return this.AdvertiseReceivePositionInternal();
         }
     }
 
@@ -239,6 +281,9 @@ internal sealed partial class ReceiveTransmission : IDisposable
             gene.Goshujin = this.genes;
             this.genes.DataPositionListChain.Add(gene);
         }
+
+        this.advertisedReceivePosition = numberOfGenes; // The sender starts with the same window.
+        this.readerSignal = new();
     }
 
     internal void ProcessReceive_Gene(DataControl dataControl, int dataPosition, BytePool.RentedMemory toBeShared)
@@ -330,11 +375,7 @@ internal sealed partial class ReceiveTransmission : IDisposable
                     this.gene2.SetRecv(dataControl, toBeShared);
                 }
 
-                if (this.totalGene == 0)
-                {
-                    completeFlag = true;
-                }
-                else if (this.totalGene == 1)
+                if (this.totalGene == 1)
                 {
                     completeFlag =
                         this.gene0?.IsReceived == true;
@@ -381,16 +422,19 @@ internal sealed partial class ReceiveTransmission : IDisposable
                 {
                     gene.SetRecv(dataControl, toBeShared);
 
-                    if (this.successiveReceivedPosition <= dataPosition)
+                    if (this.successiveReceivedPosition == dataPosition)
                     {
-                        if (this.successiveReceivedPosition == dataPosition)
+                        var position = dataPosition;
+                        var control = dataControl;
+                        while (chain.GetOrDefault(++position) is { } g && g.IsReceived)
                         {
-                            this.successiveReceivedPosition++;
+                            control = g.DataControl;
                         }
 
-                        while (chain.GetOrDefault(this.successiveReceivedPosition) is { } g && g.IsReceived)
-                        {
-                            this.successiveReceivedPosition++;
+                        this.successiveReceivedPosition = position;
+                        if (position >= this.readerPosition || control != DataControl.Valid)
+                        {// The stream reader can continue. Complete and Cancel are the last genes of a stream.
+                            this.readerSignal?.Set();
                         }
                     }
 
@@ -517,52 +561,43 @@ internal sealed partial class ReceiveTransmission : IDisposable
     {// using (this.lockObject.EnterScope())
         if (this.genes is null)
         {// Single send/recv
-            if (this.totalGene == 0)
+            var span = this.gene0!.Packet.Span;
+            dataKind = BitConverter.ToUInt32(span);
+            span = span.Slice(sizeof(uint));
+            dataId = BitConverter.ToUInt64(span);
+
+            var firstPacket = this.gene0!.Packet.Slice(12);
+            var length = firstPacket.Span.Length;
+            if (this.totalGene == 1)
             {
-                dataKind = 0;
-                dataId = 0;
-                toBeMoved = default;
+                toBeMoved = firstPacket.IncrementAndShare();
+            }
+            else if (this.totalGene == 2)
+            {
+                length += this.gene1!.Packet.Span.Length;
+                toBeMoved = BytePool.Default.Rent(length).AsMemory(0, length);
+
+                span = toBeMoved.Span;
+                firstPacket.Span.CopyTo(span);
+                span = span.Slice(firstPacket.Span.Length);
+                this.gene1!.Packet.Span.CopyTo(span);
+            }
+            else if (this.totalGene == 3)
+            {
+                length += this.gene1!.Packet.Span.Length;
+                length += this.gene2!.Packet.Span.Length;
+                toBeMoved = BytePool.Default.Rent(length).AsMemory(0, length);
+
+                span = toBeMoved.Span;
+                firstPacket.Span.CopyTo(span);
+                span = span.Slice(firstPacket.Span.Length);
+                this.gene1!.Packet.Span.CopyTo(span);
+                span = span.Slice(this.gene1!.Packet.Span.Length);
+                this.gene2!.Packet.Span.CopyTo(span);
             }
             else
             {
-                var span = this.gene0!.Packet.Span;
-                dataKind = BitConverter.ToUInt32(span);
-                span = span.Slice(sizeof(uint));
-                dataId = BitConverter.ToUInt64(span);
-
-                var firstPacket = this.gene0!.Packet.Slice(12);
-                var length = firstPacket.Span.Length;
-                if (this.totalGene == 1)
-                {
-                    toBeMoved = firstPacket.IncrementAndShare();
-                }
-                else if (this.totalGene == 2)
-                {
-                    length += this.gene1!.Packet.Span.Length;
-                    toBeMoved = BytePool.Default.Rent(length).AsMemory(0, length);
-
-                    span = toBeMoved.Span;
-                    firstPacket.Span.CopyTo(span);
-                    span = span.Slice(firstPacket.Span.Length);
-                    this.gene1!.Packet.Span.CopyTo(span);
-                }
-                else if (this.totalGene == 3)
-                {
-                    length += this.gene1!.Packet.Span.Length;
-                    length += this.gene2!.Packet.Span.Length;
-                    toBeMoved = BytePool.Default.Rent(length).AsMemory(0, length);
-
-                    span = toBeMoved.Span;
-                    firstPacket.Span.CopyTo(span);
-                    span = span.Slice(firstPacket.Span.Length);
-                    this.gene1!.Packet.Span.CopyTo(span);
-                    span = span.Slice(this.gene1!.Packet.Span.Length);
-                    this.gene2!.Packet.Span.CopyTo(span);
-                }
-                else
-                {
-                    toBeMoved = default;
-                }
+                toBeMoved = default;
             }
 
             return;
@@ -629,20 +664,21 @@ Abort:
         }
     }
 
-    internal async Task<(NetResult Result, int Written)> ProcessReceive(ReceiveStream stream, Memory<byte> buffer, CancellationToken cancellationToken)
+    internal async ValueTask<(NetResult Result, int Written)> ProcessReceive(ReceiveStream stream, Memory<byte> buffer, CancellationToken cancellationToken)
     {
         int written = 0;
-        if (this.Mode != NetTransmissionMode.Stream)
+        if (this.Mode != NetTransmissionMode.Stream || this.readerSignal is not { } signal)
         {// Reporting Completed here for an externally disposed stream would hide truncation.
             return (this.streamResult, written);
         }
 
         int remaining = buffer.Length;
-        int lastMaxReceivedPosition;
         while (true)
         {
+            int receivePosition;
             using (this.lockObject.EnterScope())
             {
+                this.readerPosition = int.MaxValue;
                 if (cancellationToken.IsCancellationRequested)
                 {
                     this.DisposeInternal(NetResult.Canceled);
@@ -678,7 +714,7 @@ Abort:
                     }
                     else if (remaining == 0)
                     {
-                        return (NetResult.Success, written);
+                        break;
                     }
                     else if (!gene.IsReceived)
                     {// Wait for data arrival.
@@ -726,37 +762,36 @@ Abort:
                     }
                 }
 
-                lastMaxReceivedPosition = this.successiveReceivedPosition;
                 if (stream.ReceivedLength >= stream.MaxStreamLength)
                 {// Complete
                     this.DisposeInternal(NetResult.Completed);
                     goto Complete;
                 }
+
+                // Work in quarters of the window: the sender does not have to wait for the space, and the reader is not resumed for every gene.
+                var quarter = Math.Max(1, chain.Capacity >> 2);
+                receivePosition = chain.EndPosition - this.advertisedReceivePosition >= quarter ? this.AdvertiseReceivePositionInternal() : 0;
+                if (remaining > 0)
+                {
+                    var requiredGenes = Math.Min(remaining, stream.MaxStreamLength - stream.ReceivedLength) / FollowingGeneFrame.MaxGeneLength;
+                    this.readerPosition = stream.CurrentGene + (int)Math.Clamp(requiredGenes, 1, quarter);
+                }
             }
 
-            // Wait for data arrival.
-            var delay = NetConstants.InitialReceiveStreamDelayMilliseconds;
-            while (this.successiveReceivedPosition == lastMaxReceivedPosition)
-            {
-                if (!this.Connection.IsActive)
-                {
-                    return (NetResult.Closed, written);
-                }
-                else if (this.Mode != NetTransmissionMode.Stream)
-                {
-                    return (this.streamResult, written);
-                }
+            if (receivePosition > 0)
+            {// The sender may be waiting for the space.
+                this.Connection.SendReceivePosition(this.TransmissionId, receivePosition);
+            }
 
-                try
-                {
-                    await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-                    delay = Math.Min(delay << 1, NetConstants.MaxReceiveStreamDelayMilliseconds);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    this.Dispose(NetResult.Canceled);
-                    return (NetResult.Canceled, written);
-                }
+            if (remaining == 0)
+            {
+                return (NetResult.Success, written);
+            }
+
+            // Wait for data arrival, disposal, or cancellation. The interval covers a terminal that stops without closing the connection.
+            using (cancellationToken.UnsafeRegister(static x => ((StreamSignal)x!).Set(), signal))
+            {
+                await signal.Wait(NetConstants.StreamCheckIntervalMilliseconds).ConfigureAwait(false);
             }
         }
 
@@ -771,6 +806,12 @@ Cancel:
 
     private static void QueueCallback(IResponseChannelInternal channel, NetResult result)
         => _ = Task.Run(() => channel.Invoke(result));
+
+    private int AdvertiseReceivePositionInternal()
+    {// using (this.lockObject.EnterScope())
+        this.advertisedReceivePosition = this.genes is null ? 0 : this.genes.DataPositionListChain.EndPosition; // 0: Disposed (Canceled)
+        return this.advertisedReceivePosition;
+    }
 
     private async ValueTask<(NetResponse Response, bool Received)> WaitCore(Task<NetResponse> task, int timeoutInMilliseconds, CancellationToken cancellationToken)
     {// I don't think this is a smart approach, but...
@@ -792,28 +833,14 @@ Cancel:
                 return (new(NetResult.Closed), false);
             }
 
-            try
-            {
-                var remainingMilliseconds = timeoutInMilliseconds < 0
-                    ? double.PositiveInfinity
-                    : Math.Max(0, timeoutInMilliseconds - Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-                var interval = TimeSpan.FromMilliseconds(Math.Min(remainingMilliseconds, NetConstants.WaitIntervalMilliseconds));
-                var result = await task.WaitAsync(interval, cancellationToken).ConfigureAwait(false);
-                return (result, true);
+            cancellationToken.ThrowIfCancellationRequested();
+            var interval = NetHelper.GetWaitInterval(started, timeoutInMilliseconds < 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(timeoutInMilliseconds));
+            if (interval == TimeSpan.Zero)
+            {// Timeout
+                return (new(NetResult.Timeout), false);
             }
-            catch (TimeoutException)
-            {
-                if (timeoutInMilliseconds < 0)
-                {// Wait indefinitely.
-                }
-                else if (Stopwatch.GetElapsedTime(started).TotalMilliseconds < timeoutInMilliseconds)
-                {// Reduce the time and continue waiting.
-                }
-                else
-                {// Timeout
-                    return (new(NetResult.Timeout), false);
-                }
-            }
+
+            await ((Task)task).WaitAsync(interval, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
             // Completing a block disposes its genes before delivering the captured response task.
             // Actual disposal completes that task itself, so the mode alone must not abort this wait.

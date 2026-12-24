@@ -1,6 +1,5 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using Tinyhand.IO;
@@ -13,15 +12,46 @@ namespace Netsphere.Stats;
 [TinyhandObject(UseServiceProvider = true)]
 public sealed partial class NodeControl
 {
+    /// <summary>
+    /// The maximum number of lifeline nodes.
+    /// </summary>
     public static readonly int MaxLifelineNodes = 32;
+
+    /// <summary>
+    /// The number of lifeline nodes above which offline nodes are removed.
+    /// </summary>
     public static readonly int SufficientLifelineNodes = 24;
+
+    /// <summary>
+    /// The maximum number of active nodes.
+    /// </summary>
     public static readonly int MaxActiveNodes = 256;
+
+    /// <summary>
+    /// The number of active nodes above which no unverified nodes are added.
+    /// </summary>
     public static readonly int SufficientActiveNodes = 32;
+
+    /// <summary>
+    /// The maximum number of nodes returned by <see cref="GetActiveNodes()"/>.
+    /// </summary>
     public static readonly int GetActiveNodesMax = 16;
+
+    /// <summary>
+    /// The time in microseconds after which a lifeline node must be checked again.
+    /// </summary>
     public static readonly long LifelineCheckIntervalMics = Mics.FromDays(1);
+
+    /// <summary>
+    /// The time in microseconds after which an active node is removed if there was no successful connection.
+    /// </summary>
     public static readonly long OnlineValidMics = Mics.FromMinutes(5);
     private static readonly long FutureConnectedToleranceMics = Mics.FromMinutes(1); // Allows clock skew between nodes.
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="NodeControl"/> class. The service provider creates it.
+    /// </summary>
+    /// <param name="netBase">The options and keys of this node.</param>
     public NodeControl(NetBase netBase)
     {
         this.netBase = netBase;
@@ -39,28 +69,55 @@ public sealed partial class NodeControl
 
     // private ActiveNode.GoshujinClass unknownNodes = new(); // this.unknownNodes.SyncObject
 
+    /// <summary>
+    /// Gets or sets a node from which the application restores its data. The library does not use it.
+    /// </summary>
     [IgnoreMember]
     public NetNode? RestorationNode { get; set; }
 
+    /// <summary>
+    /// Gets the number of lifeline nodes that are online.
+    /// </summary>
     public int CountLinfelineOnline => this.lifelineNodes.OnlineLinkChain.Count;
 
+    /// <summary>
+    /// Gets the number of lifeline nodes that are offline.
+    /// </summary>
     public int CountLinfelineOffline => this.lifelineNodes.OfflineLinkChain.Count;
 
+    /// <summary>
+    /// Gets the number of active nodes.
+    /// </summary>
     public int CountActive => this.activeNodes.Count;
 
     // public int CountUnknown => this.unknownNodes.Count;
 
+    /// <summary>
+    /// Gets a value indicating whether there is room for another lifeline node.
+    /// </summary>
     public bool CanAddLifelineNode => this.lifelineNodes.Count < MaxLifelineNodes;
 
+    /// <summary>
+    /// Gets a value indicating whether there is room for another active node.
+    /// </summary>
     public bool CanAddActiveNode => this.activeNodes.Count < MaxActiveNodes;
 
+    /// <summary>
+    /// Gets a value indicating whether there are at least <see cref="SufficientActiveNodes"/> active nodes.
+    /// </summary>
     public bool HasSufficientActiveNodes => this.CountActive >= SufficientActiveNodes;
 
+    /// <summary>
+    /// Gets a value indicating whether there is neither an active node nor a lifeline node that is online.
+    /// </summary>
     public bool NoOnlineNode => this.lifelineNodes.OnlineLinkChain.Count == 0 &&
         this.activeNodes.Count == 0;
 
     #endregion
 
+    /// <summary>
+    /// Writes the nodes to the console for diagnostics.
+    /// </summary>
     public void ShowNodes()
     {
         var sb = new StringBuilder();
@@ -92,6 +149,9 @@ public sealed partial class NodeControl
         Console.WriteLine(sb.ToString());
     }
 
+    /// <summary>
+    /// Copies lifeline nodes that are online to the active nodes until there are <see cref="SufficientActiveNodes"/>.
+    /// </summary>
     public void FromLifelineNodeToActiveNode()
     {
         if (this.CountActive >= SufficientActiveNodes ||
@@ -188,6 +248,11 @@ public sealed partial class NodeControl
         }
     }
 
+    /// <summary>
+    /// Adds a node to the active nodes.
+    /// </summary>
+    /// <param name="node">The node. It must have public IPv4 and IPv6 addresses.</param>
+    /// <returns><see langword="false"/> if the node is not valid or already known, or if there are enough active nodes.</returns>
     public bool TryAddActiveNode(NetNode node)
     {
         if (this.HasSufficientActiveNodes)
@@ -250,6 +315,11 @@ public sealed partial class NodeControl
         return true;
     }*/
 
+    /// <summary>
+    /// Takes a lifeline node that must be checked. Connect to it, and call <see cref="ReportLifelineNodeConnection"/>.
+    /// </summary>
+    /// <param name="node">The node.</param>
+    /// <returns><see langword="true"/> if there is such a node.</returns>
     public bool TryGetUncheckedLifelineNode([MaybeNullWhen(false)] out NetNode node)
     {
         node = default;
@@ -268,6 +338,11 @@ public sealed partial class NodeControl
         return true;
     }
 
+    /// <summary>
+    /// Gets a lifeline node that is online. Consecutive calls return different nodes.
+    /// </summary>
+    /// <param name="node">The node.</param>
+    /// <returns><see langword="true"/> if there is such a node.</returns>
     public bool TryGetLifelineOnlineNode([MaybeNullWhen(false)] out NetNode node)
     {
         node = default;
@@ -286,6 +361,11 @@ public sealed partial class NodeControl
         return true;
     }
 
+    /// <summary>
+    /// Gets an active node at random, preferring nodes that were not returned recently.
+    /// </summary>
+    /// <param name="node">The node.</param>
+    /// <returns><see langword="true"/> if there is an active node.</returns>
     public bool TryGetActiveNode([MaybeNullWhen(false)] out NetNode node)
     {
         node = default;
@@ -358,6 +438,10 @@ public sealed partial class NodeControl
         return ActiveNode.Integrality.Default.Integrate(this.activeNodes, brokerDelegate, cancellationToken);
     }*/
 
+    /// <summary>
+    /// Serializes the most recently connected active nodes in order to send them to another node.
+    /// </summary>
+    /// <returns>The data for <see cref="ProcessGetActiveNodes(ReadOnlySpan{byte})"/>. Return it to the pool after use.</returns>
     public BytePool.RentedMemory GetActiveNodes()
     {
         var writer = TinyhandWriter.CreateFromBytePool();
@@ -382,6 +466,10 @@ public sealed partial class NodeControl
         }
     }
 
+    /// <summary>
+    /// Adds the nodes received from another node to the active nodes. Nodes that are not valid are ignored.
+    /// </summary>
+    /// <param name="span">The data created by <see cref="GetActiveNodes()"/>.</param>
     public void ProcessGetActiveNodes(ReadOnlySpan<byte> span)
     {
         if (span.Length == 0)
@@ -414,7 +502,7 @@ public sealed partial class NodeControl
                     else
                     {// New
                         node.Goshujin = this.activeNodes;
-                        if (this.activeNodes.Count >= MaxActiveNodes)
+                        if (this.activeNodes.Count > MaxActiveNodes)
                         {
                             if (this.activeNodes.LastConnectedMicsChain.Last is { } last)
                             {
@@ -431,6 +519,11 @@ public sealed partial class NodeControl
         }
     }
 
+    /// <summary>
+    /// Updates the lists after a connection to a lifeline node. After repeated failures the node is removed.
+    /// </summary>
+    /// <param name="node">The node.</param>
+    /// <param name="result">The result of the connection.</param>
     public void ReportLifelineNodeConnection(NetNode node, ConnectionResult result)
     {
         using (this.lifelineNodes.LockObject.EnterScope())
@@ -485,6 +578,11 @@ public sealed partial class NodeControl
         }
     }
 
+    /// <summary>
+    /// Updates the list after a connection to an active node. The node is added after a success and removed after a failure.
+    /// </summary>
+    /// <param name="node">The node.</param>
+    /// <param name="result">The result of the connection.</param>
     public void ReportActiveNodeConnection(NetNode node, ConnectionResult result)
     {
         using (this.activeNodes.LockObject.EnterScope())
@@ -514,6 +612,9 @@ public sealed partial class NodeControl
         }
     }
 
+    /// <summary>
+    /// Removes nodes that are not valid.
+    /// </summary>
     public void Validate()
     {
         using (this.lifelineNodes.LockObject.EnterScope())
@@ -525,6 +626,11 @@ public sealed partial class NodeControl
         }
     }
 
+    /// <summary>
+    /// Applies the time limits to the lists. The application calls this method periodically.
+    /// </summary>
+    /// <param name="trimLifeline"><see langword="true"/> to schedule lifeline nodes for another check (<see cref="LifelineCheckIntervalMics"/>).</param>
+    /// <param name="trimActive"><see langword="true"/> to remove outdated active nodes (<see cref="OnlineValidMics"/>).</param>
     public void Trim(bool trimLifeline, bool trimActive)
     {
         using (this.lifelineNodes.LockObject.EnterScope())
@@ -532,6 +638,27 @@ public sealed partial class NodeControl
             using (this.activeNodes.LockObject.EnterScope())
             {
                 this.TrimInternal(trimLifeline, trimActive);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Adds the nodes of <see cref="NetOptions.NodeList"/> that are not in the list of lifeline nodes yet.
+    /// </summary>
+    internal void LoadNodeList()
+    {// Load NetOptions.NodeList
+        var nodes = this.netBase.NetOptions.NodeList;
+        using (this.lifelineNodes.LockObject.EnterScope())
+        {
+            foreach (var x in nodes.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (NetNode.TryParse(x, out var node, out _) &&
+                    !this.lifelineNodes.AddressChain.ContainsKey(node.Address))
+                {// New
+                    var item = new LifelineNode(node);
+                    this.lifelineNodes.Add(item);
+                    this.lifelineNodes.UncheckedListChain.AddFirst(item);
+                }
             }
         }
     }
@@ -599,26 +726,6 @@ public sealed partial class NodeControl
 
         this.ValidateInternal();
         this.TrimInternal(true, true);
-    }
-
-    private void LoadNodeList()
-    {// Load NetOptions.NodeList
-        var nodes = this.netBase.NetOptions.NodeList;
-        foreach (var x in nodes.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            if (!NetNode.TryParse(x, out var node, out _))
-            {
-                continue;
-            }
-
-            if (!this.lifelineNodes.AddressChain.TryGetValue(node.Address, out var item))
-            {// New
-                item = new LifelineNode(node);
-                this.lifelineNodes.Add(item);
-                this.lifelineNodes.UncheckedListChain.AddFirst(item);
-                continue;
-            }
-        }
     }
 
     private void TrimInternal(bool trimLifeline, bool trimActive)

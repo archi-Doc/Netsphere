@@ -1,12 +1,16 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Diagnostics.CodeAnalysis;
-using System.Runtime.CompilerServices;
 using Tinyhand.IO;
-using Tinyhand.Tree;
 
 namespace Netsphere;
 
+/// <summary>
+/// Receives the response of a service method with a <see cref="ResponseChannel{TResponse}"/> parameter.
+/// </summary>
+/// <typeparam name="TReceive">The type of the response.</typeparam>
+/// <param name="result">The result. It is <see cref="NetResult.Timeout"/> if no response arrived in time, and <see cref="NetResult.Closed"/> if the connection was closed.</param>
+/// <param name="value">The response. It is valid only for <see cref="NetResult.Success"/>.</param>
 public delegate void ResponseDelegate<TReceive>(NetResult result, TReceive? value);
 
 /// <summary>
@@ -14,18 +18,35 @@ public delegate void ResponseDelegate<TReceive>(NetResult result, TReceive? valu
 /// </summary>
 public interface IResponseChannelInternal
 {
+    /// <summary>
+    /// Reports a failure to the callback.
+    /// </summary>
+    /// <param name="result">The result.</param>
     void Invoke(NetResult result);
 
+    /// <summary>
+    /// Reports a response to the callback.
+    /// </summary>
+    /// <param name="response">The response.</param>
     void Invoke(NetResponse response);
 
     // internal void SetSendTransmission(SendTransmission sendTransmission);
 }
 
 /// <summary>
-/// Carries a synchronous RPC response or a client callback for that response.
+/// Delivers the response of a service method to a callback, which avoids the allocation of a task.
 /// </summary>
-/// <typeparam name="TResponse">The response type.</typeparam>
-/// <remarks>Pass as the final ref parameter of a void service method. The server calls SetResponse; the client supplies a callback. Use Task-based methods for asynchronous handlers.</remarks>
+/// <typeparam name="TResponse">The type of the response.</typeparam>
+/// <remarks>
+/// The service method has the form <c>void Method(..., ref ResponseChannel&lt;T&gt; channel)</c>. The server calls <see cref="SetResponse"/> before the method returns, so it cannot be asynchronous.<br/>
+/// The callback is called once, also after a failure. It must be short and must not block, because it can run on the receive thread.
+/// </remarks>
+/// <example>
+/// <code>
+/// var channel = new ResponseChannel&lt;int&gt;((result, value) =&gt; Console.WriteLine($"{result}: {value}"));
+/// connection.GetService&lt;ICallbackService&gt;().Sum(1, 2, ref channel);
+/// </code>
+/// </example>
 [TinyhandObject]
 public partial record struct ResponseChannel<TResponse> : IResponseChannelInternal, ITinyhandSerializable<ResponseChannel<TResponse>>, ITinyhandReconstructable<ResponseChannel<TResponse>>, ITinyhandCloneable<ResponseChannel<TResponse>>, ITinyhandSingleLayoutSerializable
 {
@@ -44,14 +65,24 @@ public partial record struct ResponseChannel<TResponse> : IResponseChannelIntern
     // public ResponseDelegate<TResponse>? ResponseDelegate { get; private set; }
     public readonly ResponseDelegate<TResponse>? ResponseDelegate;
 
+    /// <summary>
+    /// Gets a value indicating whether the service method has set a response.
+    /// </summary>
     [MemberNotNullWhen(true, nameof(Value))]
     public bool IsValueSet { get; private set; }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ResponseChannel{TResponse}"/> struct for a client.
+    /// </summary>
+    /// <param name="receiveDelegate">The callback that receives the response, or <see langword="null"/> to ignore it.</param>
     public ResponseChannel(ResponseDelegate<TResponse>? receiveDelegate)
     {
         this.ResponseDelegate = receiveDelegate;
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ResponseChannel{TResponse}"/> struct without a callback.
+    /// </summary>
     public ResponseChannel()
     {
     }
@@ -99,7 +130,7 @@ public partial record struct ResponseChannel<TResponse> : IResponseChannelIntern
     /// <summary>
     /// Sets the response value before the synchronous service handler returns.
     /// </summary>
-    /// <param name="value">The response to serialize.</param>
+    /// <param name="value">The response. It must not be <see langword="null"/>: the client receives <see cref="NetResult.DeserializationFailed"/> if the response is missing.</param>
     public void SetResponse(TResponse value)
     {
         this.Value = value;

@@ -1,8 +1,5 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using Netsphere.Crypto;
-using ValueLink.Integrality;
-
 namespace Netsphere.Stats;
 
 /// <summary>
@@ -44,12 +41,20 @@ public sealed partial class ActiveNode : NetNode
         }
     }*/
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ActiveNode"/> class.
+    /// </summary>
+    /// <param name="netNode">The address and public key of the node.</param>
     public ActiveNode(NetNode netNode)
     {
         this.Address = netNode.Address;
         this.PublicKey = netNode.PublicKey;
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ActiveNode"/> class.
+    /// </summary>
+    /// <param name="node">The node to copy.</param>
     public ActiveNode(LifelineNode node)
     {
         this.Address = node.Address;
@@ -63,6 +68,9 @@ public sealed partial class ActiveNode : NetNode
     {
     }
 
+    /// <summary>
+    /// Sets <see cref="LastConnectedMics"/> to the current time.
+    /// </summary>
     public void ConnectionSucceeded()
     {
         this.LastConnectedMicsValue = Mics.FastCorrected;
@@ -70,6 +78,9 @@ public sealed partial class ActiveNode : NetNode
 
     #region FieldAndProperty
 
+    /// <summary>
+    /// Gets the time of the last successful connection, in microseconds (UTC).
+    /// </summary>
     [Key(2)]
     [Link(Type = ChainType.ReverseOrdered, Accessibility = ValueLinkAccessibility.Public, GenerateValue = true)]
     public long LastConnectedMics { get; private set; }

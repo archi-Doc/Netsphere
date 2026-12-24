@@ -10,15 +10,31 @@ namespace Netsphere.Crypto;
 #pragma warning disable SA1401
 
 /// <summary>
-/// Stores secret seed material and derives encryption or signing keys.
+/// Represents a secret key, which is either the identity of a node (<see cref="NewEncryption()"/>) or a key for signatures (<see cref="NewSignature()"/>).
 /// </summary>
+/// <remarks>
+/// Store a key with <see cref="UnsafeToString()"/> in a protected place, and restore it with <see cref="TryParse(ReadOnlySpan{char}, out SeedKey)"/>.<br/>
+/// Distribute only the public key (<see cref="GetEncryptionPublicKey"/> or <see cref="GetSignaturePublicKey"/>).
+/// </remarks>
 [TinyhandObject]
 public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<SeedKey>, IDisposable
-{// !!!Base64Url(Seed+Checksum)!!!(s:Base64Url(PublicKey+Checksum))
+{
+    // !!!Base64Url(Seed+Checksum)!!!(s:Base64Url(PublicKey+Checksum))
+
+    /// <summary>
+    /// Gets the maximum length of the text form.
+    /// </summary>
     public static int MaxStringLength => SeedKeyHelper.MaxPrivateKeyLengthInBase64;
 
+    /// <summary>
+    /// Gets a key without a seed.
+    /// </summary>
     public static SeedKey Invalid { get; } = new();
 
+    /// <summary>
+    /// Gets the length of the text form.
+    /// </summary>
+    /// <returns>The number of characters.</returns>
     public int GetStringLength() => this.KeyOrientation switch
     {
         KeyOrientation.Encryption => SeedKeyHelper.MaxPrivateKeyLengthInBase64,
@@ -26,12 +42,33 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
         _ => SeedKeyHelper.SeedLengthInBase64,
     };
 
+    /// <summary>
+    /// Writes the text form, which contains the secret seed. See <see cref="UnsafeToString()"/>.
+    /// </summary>
+    /// <param name="destination">The destination.</param>
+    /// <param name="charsWritten">The number of characters written.</param>
+    /// <param name="conversionOptions">Not used.</param>
+    /// <returns><see langword="false"/> if the destination is too short.</returns>
     public bool TryFormat(Span<char> destination, out int charsWritten, IConversionOptions? conversionOptions = default)
         => this.UnsafeTryFormat(destination, out charsWritten);
 
+    /// <summary>
+    /// Parses the text form of a secret key, which <see cref="UnsafeToString()"/> creates.
+    /// </summary>
+    /// <param name="base64url">The text, for example <c>!!!...!!!(e!...)</c>.</param>
+    /// <param name="secretKey">The secret key.</param>
+    /// <returns><see langword="true"/> if the text is valid.</returns>
     public static bool TryParse(ReadOnlySpan<char> base64url, [MaybeNullWhen(false)] out SeedKey secretKey)
         => TryParse(base64url, out secretKey, out _);
 
+    /// <summary>
+    /// Parses the text form of a secret key, which <see cref="UnsafeToString()"/> creates.
+    /// </summary>
+    /// <param name="source">The text, for example <c>!!!...!!!(e!...)</c>.</param>
+    /// <param name="secretKey">The secret key.</param>
+    /// <param name="charsRead">The number of characters that were read.</param>
+    /// <param name="conversionOptions">Not used.</param>
+    /// <returns><see langword="true"/> if the text is valid.</returns>
     public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out SeedKey secretKey, out int charsRead, IConversionOptions? conversionOptions = default)
     {// !!!seed!!!, !!!seed!!!(s:key)
         Span<byte> seed = stackalloc byte[SeedKeyHelper.SeedSize];
@@ -49,18 +86,41 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
         }
     }
 
+    /// <summary>
+    /// Creates a random key for a node.
+    /// </summary>
+    /// <returns>The secret key.</returns>
     public static SeedKey NewEncryption()
         => New(KeyOrientation.Encryption);
 
+    /// <summary>
+    /// Creates a key for a node from a seed.
+    /// </summary>
+    /// <param name="seed">The secret seed (32 bytes). The same seed always gives the same key.</param>
+    /// <returns>The secret key.</returns>
     public static SeedKey NewEncryption(ReadOnlySpan<byte> seed)
         => New(seed, KeyOrientation.Encryption);
 
+    /// <summary>
+    /// Creates a random key for signatures.
+    /// </summary>
+    /// <returns>The secret key.</returns>
     public static SeedKey NewSignature()
         => New(KeyOrientation.Signature);
 
+    /// <summary>
+    /// Creates a key for signatures from a seed.
+    /// </summary>
+    /// <param name="seed">The secret seed (32 bytes). The same seed always gives the same key.</param>
+    /// <returns>The secret key.</returns>
     public static SeedKey NewSignature(ReadOnlySpan<byte> seed)
         => New(seed, KeyOrientation.Signature);
 
+    /// <summary>
+    /// Creates a random key.
+    /// </summary>
+    /// <param name="keyOrientation">The purpose of the key. It affects only the text form; every key can encrypt and sign.</param>
+    /// <returns>The secret key.</returns>
     public static SeedKey New(KeyOrientation keyOrientation)
     {
         Span<byte> seed = stackalloc byte[SeedKeyHelper.SeedSize];
@@ -68,6 +128,12 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
         return new(seed, keyOrientation);
     }
 
+    /// <summary>
+    /// Creates a key from a seed.
+    /// </summary>
+    /// <param name="seed">The secret seed (32 bytes). The same seed always gives the same key.</param>
+    /// <param name="keyOrientation">The purpose of the key. It affects only the text form; every key can encrypt and sign.</param>
+    /// <returns>The secret key.</returns>
     public static SeedKey New(ReadOnlySpan<byte> seed, KeyOrientation keyOrientation)
     {
         if (seed.Length != SeedKeyHelper.SeedSize)
@@ -78,6 +144,13 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
         return new(seed, keyOrientation);
     }
 
+    /// <summary>
+    /// Derives another key. The same arguments always give the same key.
+    /// </summary>
+    /// <param name="baseSeedKey">The key from which the new key is derived.</param>
+    /// <param name="additional">Data that distinguishes the derived keys, for example a name.</param>
+    /// <returns>The secret key.</returns>
+    /// <exception cref="ArgumentException">The base key has no seed.</exception>
     public static SeedKey New(SeedKey baseSeedKey, ReadOnlySpan<byte> additional)
     {
         if (!baseSeedKey.IsValid)
@@ -205,6 +278,9 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
     [Key(0)]
     private byte[] seed = Array.Empty<byte>();
 
+    /// <summary>
+    /// Gets the purpose of the key.
+    /// </summary>
     [Key(1)]
     public KeyOrientation KeyOrientation { get; private set; } = KeyOrientation.NotSpecified;
 
@@ -260,30 +336,54 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
         }
     }
 
+    /// <summary>
+    /// Gets the public key for encryption, for example for a <see cref="NetNode"/>.
+    /// </summary>
+    /// <returns>The public key.</returns>
     public EncryptionPublicKey GetEncryptionPublicKey()
     {
         this.PrepareKey();
         return new(this.encryptionPublicKey);
     }
 
+    /// <summary>
+    /// Gets the public key that verifies the signatures of this key.
+    /// </summary>
+    /// <returns>The public key.</returns>
     public SignaturePublicKey GetSignaturePublicKey()
     {
         this.PrepareKey();
         return new(this.signaturePublicKey);
     }
 
+    /// <summary>
+    /// Gets the bytes of the public key for encryption.
+    /// </summary>
+    /// <returns>The 32 bytes of the public key.</returns>
     public ReadOnlySpan<byte> GetEncryptionPublicKeySpan()
     {
         this.PrepareKey();
         return this.encryptionPublicKey.AsSpan();
     }
 
+    /// <summary>
+    /// Gets the bytes of the public key that verifies the signatures of this key.
+    /// </summary>
+    /// <returns>The 32 bytes of the public key.</returns>
     public ReadOnlySpan<byte> GetSignaturePublicKeySpan()
     {
         this.PrepareKey();
         return this.signaturePublicKey.AsSpan();
     }
 
+    /// <summary>
+    /// Encrypts and authenticates data for the owner of a public key.
+    /// </summary>
+    /// <param name="message">The data.</param>
+    /// <param name="nonce24">A nonce of 24 bytes, which must be unique for each message.</param>
+    /// <param name="publicKey32">The encryption public key of the receiver (32 bytes).</param>
+    /// <param name="cipher">The destination, 16 bytes longer than the data.</param>
+    /// <returns><see langword="false"/> if a length is not valid.</returns>
     public bool TryEncrypt(ReadOnlySpan<byte> message, ReadOnlySpan<byte> nonce24, ReadOnlySpan<byte> publicKey32, Span<byte> cipher)
     {
         if (nonce24.Length != CryptoBox.NonceSize)
@@ -306,6 +406,14 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
         return true;
     }
 
+    /// <summary>
+    /// Decrypts and verifies data that was encrypted for this key.
+    /// </summary>
+    /// <param name="cipher">The encrypted data.</param>
+    /// <param name="nonce24">The nonce used for the encryption (24 bytes).</param>
+    /// <param name="publicKey32">The encryption public key of the sender (32 bytes).</param>
+    /// <param name="data">The destination, 16 bytes shorter than the encrypted data.</param>
+    /// <returns><see langword="false"/> if a length is not valid or the data was changed.</returns>
     public bool TryDecrypt(ReadOnlySpan<byte> cipher, ReadOnlySpan<byte> nonce24, ReadOnlySpan<byte> publicKey32, Span<byte> data)
     {
         if (nonce24.Length != CryptoBox.NonceSize)
@@ -327,6 +435,11 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
         return CryptoBox.TryDecrypt(cipher, nonce24, this.encryptionSecretKey, publicKey32, data);
     }
 
+    /// <summary>
+    /// Signs data. Verify the signature with <see cref="SignaturePublicKey.Verify"/>. To sign objects, use <see cref="NetHelper.Sign{T}(SeedKey, T)"/>.
+    /// </summary>
+    /// <param name="message">The data.</param>
+    /// <param name="signature">The destination (<see cref="SeedKeyHelper.SignatureSize"/> bytes).</param>
     public void Sign(ReadOnlySpan<byte> message, Span<byte> signature)
     {
         if (signature.Length != CryptoSign.SignatureSize)
@@ -338,6 +451,11 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
         CryptoSign.Sign(message, this.signatureSecretKey, signature);
     }
 
+    /// <summary>
+    /// Derives key material that is shared with the owner of a public key. Use <see cref="TryDeriveKeyMaterial"/> for keys received from other nodes.
+    /// </summary>
+    /// <param name="publicKey">The encryption public key of the peer.</param>
+    /// <param name="keyMaterial">The destination (<see cref="CryptoBox.SharedSecretSize"/> bytes).</param>
     public void DeriveKeyMaterial(EncryptionPublicKey publicKey, Span<byte> keyMaterial)
     {
         if (keyMaterial.Length != CryptoBox.SharedSecretSize)
@@ -374,15 +492,29 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
         }
     }
 
+    /// <summary>
+    /// Determines whether the seeds are equal, in constant time.
+    /// </summary>
+    /// <param name="other">The key to compare.</param>
+    /// <returns><see langword="true"/> if the seeds are equal.</returns>
     public bool Equals(SeedKey? other)
         => other is not null && CryptographicOperations.FixedTimeEquals(this.seed, other.seed);
 
+    /// <inheritdoc/>
     public override int GetHashCode()
         => (int)XxHash3.Hash64(this.seed); // Does not expose seed bytes, and accepts an empty seed.
 
+    /// <summary>
+    /// Gets the name of this type, so that the seed does not appear in logs by accident. Use <see cref="UnsafeToString()"/> to store the key.
+    /// </summary>
+    /// <returns>The name.</returns>
     public override string ToString()
         => $"SeedKey";
 
+    /// <summary>
+    /// Gets the text form, which <see cref="TryParse(ReadOnlySpan{char}, out SeedKey)"/> can read.
+    /// </summary>
+    /// <returns>The text form. It contains the secret seed: do not log it, and store it only in a protected place.</returns>
     public string UnsafeToString()
     {
         Span<char> span = stackalloc char[this.GetStringLength()];
@@ -438,6 +570,9 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
         return true;
     }
 
+    /// <summary>
+    /// Erases the seed and all derived keys. The key cannot be used afterwards.
+    /// </summary>
     public void Clear()
     {// Detach the arrays so that later use fails instead of deriving or reusing all-zero keys.
         using (this.lockObject.EnterScope())

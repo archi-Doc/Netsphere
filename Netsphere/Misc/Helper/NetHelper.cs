@@ -1,5 +1,6 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -24,6 +25,39 @@ public static class NetHelper
     internal const string TripleQuotes = "\"\"\"";
     private const int StreamBufferSize = 1024 * 1024 * 4; // 4 MB
 
+    /// <summary>
+    /// Gets the time until a waiting operation checks its state again.
+    /// </summary>
+    /// <param name="startingTimestamp">The <see cref="Stopwatch"/> timestamp at which the operation started.</param>
+    /// <param name="timeout">The time limit of the operation. A negative value waits indefinitely.</param>
+    /// <returns>At most <see cref="NetConstants.WaitIntervalTimeSpan"/>, or <see cref="TimeSpan.Zero"/> once the time limit has passed.</returns>
+    internal static TimeSpan GetWaitInterval(long startingTimestamp, TimeSpan timeout)
+    {
+        if (timeout < TimeSpan.Zero)
+        {
+            return NetConstants.WaitIntervalTimeSpan;
+        }
+
+        var remaining = timeout - Stopwatch.GetElapsedTime(startingTimestamp);
+        if (remaining <= TimeSpan.Zero)
+        {
+            return TimeSpan.Zero;
+        }
+
+        // Timers truncate to milliseconds. Round up, so that the last fraction does not turn into a busy loop.
+        return remaining < NetConstants.WaitIntervalTimeSpan
+            ? TimeSpan.FromMilliseconds(Math.Ceiling(remaining.TotalMilliseconds))
+            : NetConstants.WaitIntervalTimeSpan;
+    }
+
+    /// <summary>
+    /// Signs an object with the current time and a salt.
+    /// </summary>
+    /// <typeparam name="T">The type of the object.</typeparam>
+    /// <param name="seedKey">The secret key of the signer.</param>
+    /// <param name="value">The object, which receives the public key, the time, the salt, and the signature.</param>
+    /// <param name="salt">The salt, usually <see cref="Connection.EmbryoSalt"/>. The receiver verifies it with <see cref="ValidateAndVerify{T}(T, ulong)"/>.</param>
+    /// <returns><see langword="true"/>.</returns>
     public static bool SignWithSalt<T>(this SeedKey seedKey, T value, ulong salt)
         where T : ITinyhandSerializable<T>, ISignAndVerify
     {
@@ -48,6 +82,13 @@ public static class NetHelper
         }
     }
 
+    /// <summary>
+    /// Computes the hash of an object with BLAKE3 (32 bytes).
+    /// </summary>
+    /// <typeparam name="T">The type of the object.</typeparam>
+    /// <param name="value">The object, or <see langword="null"/>.</param>
+    /// <param name="level">Members whose <c>Level</c> is higher are excluded.</param>
+    /// <returns>The hash.</returns>
     public static Identifier GetIdentifier<T>(this T? value, int level = TinyhandWriter.DefaultSignatureLevel)
         where T : ITinyhandSerializable
     {
@@ -92,6 +133,11 @@ public static class NetHelper
         }
     }*/
 
+    /// <summary>
+    /// Gets an IPv6 address of this computer that is neither temporary nor local (Windows only).
+    /// </summary>
+    /// <param name="ipv6">The address.</param>
+    /// <returns><see langword="true"/> if there is such an address.</returns>
     [SupportedOSPlatform("windows")]
     public static bool TryGetStaticIpv6Address([MaybeNullWhen(false)] out IPAddress ipv6)
     {
@@ -122,6 +168,12 @@ public static class NetHelper
         return false;
     }
 
+    /// <summary>
+    /// Parses a node, or parses an address and asks the node for its public key.
+    /// </summary>
+    /// <param name="netTerminal">The terminal.</param>
+    /// <param name="nodeString">The text of a <see cref="NetNode"/> or a <see cref="NetAddress"/>.</param>
+    /// <returns>The node, or <see langword="null"/>. An address is resolved only if <see cref="NetBase.AllowUnsafeConnection"/> is <see langword="true"/> on both nodes, and the key is not verified.</returns>
     public static async Task<NetNode?> TryGetNetNode(NetTerminal netTerminal, string nodeString)
     {
         if (NetNode.TryParse(nodeString, out var netNode, out _))
@@ -137,10 +189,22 @@ public static class NetHelper
         return await netTerminal.UnsafeGetNetNode(netAddress).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Determines whether a result is an error, that is, neither <see cref="NetResult.Success"/> nor <see cref="NetResult.Completed"/>.
+    /// </summary>
+    /// <param name="result">The result.</param>
+    /// <returns><see langword="true"/> if the result is an error.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsError(this NetResult result)
         => result != NetResult.Success && result != NetResult.Completed;
 
+    /// <summary>
+    /// Copies a network stream to a <see cref="Stream"/>, for example a file.
+    /// </summary>
+    /// <param name="receiveStream">The source, which is read to its end.</param>
+    /// <param name="stream">The destination. It is not disposed.</param>
+    /// <param name="cancellationToken">Cancels the operation and abandons the source.</param>
+    /// <returns><see cref="NetResult.Success"/> if the whole stream was copied. Exceptions of the destination are thrown after the source has been released.</returns>
     public static async Task<NetResult> ReceiveStreamToStream(ReceiveStream receiveStream, Stream stream, CancellationToken cancellationToken = default)
     {
         var result = NetResult.UnknownError;
@@ -169,41 +233,15 @@ public static class NetHelper
                 }
             }
         }
-        finally
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            rentArray.Return();
+            receiveStream.Dispose();
+            result = NetResult.Canceled;
         }
-
-        return result;
-    }
-
-    public static async Task<NetResult> ReceiveStreamToStream<TResponse>(ReceiveStream<TResponse> receiveStream, Stream stream, CancellationToken cancellationToken = default)
-    {
-        var result = NetResult.UnknownError;
-        var rentArray = BytePool.Default.Rent(StreamBufferSize);
-        try
-        {
-            while (true)
-            {
-                (result, var written) = await receiveStream.Receive(rentArray.AsMemory().Memory, cancellationToken).ConfigureAwait(false);
-                if (written > 0)
-                {
-                    await stream.WriteAsync(rentArray.AsMemory(0, written).Memory, cancellationToken).ConfigureAwait(false);
-                }
-
-                if (result == NetResult.Success)
-                {// Continue
-                }
-                else if (result == NetResult.Completed)
-                {// Completed
-                    result = NetResult.Success;
-                    break;
-                }
-                else
-                {// Error
-                    break;
-                }
-            }
+        catch
+        {// The destination failed: release the stream instead of keeping its transmission until it expires.
+            receiveStream.Dispose();
+            throw;
         }
         finally
         {
@@ -213,6 +251,24 @@ public static class NetHelper
         return result;
     }
 
+    /// <summary>
+    /// Copies an upload to a <see cref="Stream"/>, for example a file. Call <see cref="ReceiveStream{TResponse}.SendAndDispose"/> afterwards.
+    /// </summary>
+    /// <typeparam name="TResponse">The type of the response.</typeparam>
+    /// <param name="receiveStream">The source, which is read to its end.</param>
+    /// <param name="stream">The destination. It is not disposed.</param>
+    /// <param name="cancellationToken">Cancels the operation and abandons the source.</param>
+    /// <returns><see cref="NetResult.Success"/> if the whole stream was copied. Exceptions of the destination are thrown after the source has been released.</returns>
+    public static Task<NetResult> ReceiveStreamToStream<TResponse>(ReceiveStream<TResponse> receiveStream, Stream stream, CancellationToken cancellationToken = default)
+        => ReceiveStreamToStream(receiveStream.BaseStream, stream, cancellationToken);
+
+    /// <summary>
+    /// Copies a <see cref="Stream"/> to a network stream and completes it.
+    /// </summary>
+    /// <param name="stream">The source, which is read to its end. It is not disposed.</param>
+    /// <param name="sendStream">The destination. Its maximum length must not be shorter than the source.</param>
+    /// <param name="cancellationToken">Cancels the operation and the network stream.</param>
+    /// <returns><see cref="NetResult.Success"/> if the peer received the whole stream. Exceptions of the source are thrown after the network stream has been canceled.</returns>
     public static async Task<NetResult> StreamToSendStream(Stream stream, SendStream sendStream, CancellationToken cancellationToken = default)
     {
         var result = NetResult.Success;
@@ -249,6 +305,14 @@ public static class NetHelper
         return result;
     }
 
+    /// <summary>
+    /// Copies a <see cref="Stream"/> to a network stream, completes it, and waits for the response.
+    /// </summary>
+    /// <typeparam name="TReceive">The type of the response.</typeparam>
+    /// <param name="stream">The source, which is read to its end. It is not disposed.</param>
+    /// <param name="sendStream">The destination. Its maximum length must not be shorter than the source.</param>
+    /// <param name="cancellationToken">Cancels the operation and the network stream.</param>
+    /// <returns>The result and the response. Exceptions of the source are thrown after the network stream has been canceled.</returns>
     public static async Task<NetResultAndValue<TReceive>> StreamToSendStream<TReceive>(Stream stream, SendStreamAndReceive<TReceive> sendStream, CancellationToken cancellationToken = default)
     {
         var result = NetResult.Success;
@@ -298,6 +362,12 @@ public static class NetHelper
         }
     }
 
+    /// <summary>
+    /// Reads the result of a call. Generated code uses this method.
+    /// </summary>
+    /// <param name="dataId">The data id of the response, which holds the result if there is no payload.</param>
+    /// <param name="span">The payload.</param>
+    /// <param name="value">The result.</param>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void DeserializeNetResult(ulong dataId, ReadOnlySpan<byte> span, out NetResult value)
     {
@@ -311,6 +381,12 @@ public static class NetHelper
         }
     }
 
+    /// <summary>
+    /// Reads a result written by <see cref="SerializeNetResult(NetResult, out BytePool.RentedMemory)"/>.
+    /// </summary>
+    /// <param name="span">The payload.</param>
+    /// <param name="value">The result.</param>
+    /// <returns><see langword="true"/> if the payload has the length of a result.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool TryDeserializeNetResult(ReadOnlySpan<byte> span, out NetResult value)
     {
@@ -395,6 +471,13 @@ public static class NetHelper
         }
     }
 
+    /// <summary>
+    /// Deserializes a value with Tinyhand. Generated code uses this method.
+    /// </summary>
+    /// <typeparam name="T">The type of the value.</typeparam>
+    /// <param name="rentMemory">The payload. This method does not return it.</param>
+    /// <param name="value">The value.</param>
+    /// <returns><see langword="true"/> if the payload is valid.</returns>
     public static bool Deserialize<T>(BytePool.RentedMemory rentMemory, out T? value)
     {
         try
@@ -409,12 +492,32 @@ public static class NetHelper
         }
     }
 
+    /// <summary>
+    /// Deserializes a value with Tinyhand.
+    /// </summary>
+    /// <typeparam name="T">The type of the value.</typeparam>
+    /// <param name="rentMemory">The payload. This method does not return it.</param>
+    /// <param name="value">The value.</param>
+    /// <returns><see langword="true"/> if the payload is valid.</returns>
     public static bool TryDeserialize<T>(BytePool.RentedMemory rentMemory, [MaybeNullWhen(false)] out T value)
         => TinyhandSerializer.TryDeserialize<T>(rentMemory.Memory.Span, out value, TinyhandSerializerOptions.Standard);
 
+    /// <summary>
+    /// Deserializes a value with Tinyhand.
+    /// </summary>
+    /// <typeparam name="T">The type of the value.</typeparam>
+    /// <param name="rentMemory">The payload. This method does not return it.</param>
+    /// <param name="value">The value.</param>
+    /// <returns><see langword="true"/> if the payload is valid.</returns>
     public static bool TryDeserialize<T>(BytePool.RentedReadOnlyMemory rentMemory, [MaybeNullWhen(false)] out T value)
         => TinyhandSerializer.TryDeserialize<T>(rentMemory.Memory.Span, out value, TinyhandSerializerOptions.Standard);
 
+    /// <summary>
+    /// Signs an object with the current time. The signature is valid on every connection.
+    /// </summary>
+    /// <typeparam name="T">The type of the object.</typeparam>
+    /// <param name="seedKey">The secret key of the signer.</param>
+    /// <param name="value">The object, which receives the public key, the time, and the signature. Its salt is not changed.</param>
     public static void Sign<T>(this SeedKey seedKey, T value)
         where T : ITinyhandSerializable<T>, ISignAndVerify
     {
@@ -438,6 +541,13 @@ public static class NetHelper
         }
     }
 
+    /// <summary>
+    /// Signs an object with the current time and the salt of a connection.
+    /// </summary>
+    /// <typeparam name="T">The type of the object.</typeparam>
+    /// <param name="seedKey">The secret key of the signer.</param>
+    /// <param name="value">The object, which receives the public key, the time, the salt, and the signature.</param>
+    /// <param name="connection">The connection through which the object is sent. The receiver verifies it with <see cref="ValidateAndVerify{T}(T, Connection)"/>.</param>
     public static void Sign<T>(this SeedKey seedKey, T value, Connection connection)
         where T : ITinyhandSerializable<T>, ISignAndVerify
     {
@@ -513,17 +623,39 @@ public static class NetHelper
         }
     }
 
+    /// <summary>
+    /// Gets the data id that block requests use for a pair of types.
+    /// </summary>
+    /// <typeparam name="TSend">The type of the request.</typeparam>
+    /// <typeparam name="TReceive">The type of the response.</typeparam>
+    /// <returns>The data id.</returns>
     public static ulong GetDataId<TSend, TReceive>()
         => (ulong)TinyhandTypeIdentifier.GetTypeIdentifier<TSend>() | ((ulong)TinyhandTypeIdentifier.GetTypeIdentifier<TReceive>() << 32);
 
+    /// <summary>
+    /// Serializes an object to Base64 (URL-safe).
+    /// </summary>
+    /// <typeparam name="T">The type of the object.</typeparam>
+    /// <param name="value">The object.</param>
+    /// <returns>The text.</returns>
     public static string ToBase64<T>(this T value)
         where T : ITinyhandSerializable<T>
     {
         return FastBase64Url.EncodeToString(TinyhandSerializer.SerializeObject(value));
     }
 
+    /// <summary>
+    /// Gets the lower 16 bits as four hexadecimal digits, for logs.
+    /// </summary>
+    /// <param name="gene">The value.</param>
+    /// <returns>The text.</returns>
     public static string To4Hex(this ulong gene) => $"{(ushort)gene:x4}";
 
+    /// <summary>
+    /// Gets the lower 16 bits as four hexadecimal digits, for logs.
+    /// </summary>
+    /// <param name="id">The value.</param>
+    /// <returns>The text.</returns>
     public static string To4Hex(this uint id) => $"{(ushort)id:x4}";
 
     /* Implemented in SimpleCommandLine
@@ -541,6 +673,15 @@ public static class NetHelper
         return text;
     }*/
 
+    /// <summary>
+    /// Connects to a node and requests a longer maximum stream length, for command-line tools.
+    /// </summary>
+    /// <typeparam name="TService">The type of the service.</typeparam>
+    /// <param name="netTerminal">The terminal.</param>
+    /// <param name="node">The text of a <see cref="NetNode"/>. If it is not valid, the environment variable <c>NodeName</c> is used.</param>
+    /// <param name="remotePrivateKey">The secret key that signs the request. If it is not valid, the environment variable <c>RemoteSecretkey</c> is used.</param>
+    /// <param name="maxStreamLength">The maximum stream length to request.</param>
+    /// <returns>The connection, which the caller disposes, and the service; or <see langword="null"/> values if an argument is not valid, the connection failed, or the server refused the request.</returns>
     public static async Task<(ClientConnection? Connection, TService? Service)> TryGetStreamService<TService>(NetTerminal netTerminal, string node, string remotePrivateKey, long maxStreamLength)
         where TService : INetService, INetServiceWithUpdateAgreement
     {

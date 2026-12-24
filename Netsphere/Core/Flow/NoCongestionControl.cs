@@ -1,7 +1,6 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Runtime.CompilerServices;
-using Arc.Collections;
 
 namespace Netsphere.Core;
 
@@ -31,7 +30,9 @@ internal class NoCongestionControl : ICongestionControl
     {
         using (this.lockObject.EnterScope())
         {
-            var rto = Mics.FastSystem + sendGene.SendTransmission.Connection.TaichiTimeout + additional;
+            var connection = sendGene.SendTransmission.Connection;
+            sendGene.Taichi = sendGene.CurrentState == SendGene.State.Sent ? connection.Taichi : connection.GetNextTaichi(sendGene.Taichi);
+            var rto = Mics.FastSystem + connection.GetTaichiTimeout(sendGene.Taichi) + additional;
             if (NetConstants.LogLowLevelNet)
             {
                 // sendGene.SendTransmission.Connection.Logger.GetWriter(LogLevel.Debug)?.Write($"RTT {sendGene.SendTransmission.Connection.SmoothedRtt}, var {sendGene.SendTransmission.Connection.RttVar}, Taichi timeout {sendGene.SendTransmission.Connection.TaichiTimeout}, RTO {sendGene.SendTransmission.Connection.RetransmissionTimeout}");
@@ -53,7 +54,7 @@ internal class NoCongestionControl : ICongestionControl
     {
         using (this.lockObject.EnterScope())
         {
-            if (ack)
+            if (ack && sendGene.CurrentState == SendGene.State.Sent)
             {// Only an acknowledgement shows that the path works; disposing an unacknowledged gene must not reset the resend backoff.
                 sendGene.SendTransmission.Connection.ResetTaichi();
             }
@@ -93,7 +94,6 @@ internal class NoCongestionControl : ICongestionControl
                     continue;
                 }
 
-                gene.SendTransmission.Connection.DoubleTaichi();
                 if (!gene.Resend_NotThreadSafe(netSender, addition++))
                 {// Cannot send
                     this.genesInFlight.RemoveNode(firstNode);

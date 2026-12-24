@@ -3,7 +3,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using Netsphere.Packet;
-using Netsphere.Relay;
 
 namespace Netsphere.Core;
 
@@ -186,7 +185,7 @@ NewPacket:
             }
             else
             {// Block/Stream
-                int maxReceivePosition = item.ReceiveTransmission.MaxReceivePosition;
+                int maxReceivePosition = item.ReceiveTransmission.AdvertiseReceivePosition();
                 int successiveReceivedPosition = item.ReceiveTransmission.SuccessiveReceivedPosition;
 
                 BitConverter.TryWriteBytes(span, maxReceivePosition); // 4 bytes

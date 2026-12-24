@@ -12,15 +12,54 @@ namespace Netsphere;
 /// <remarks>The network sender refreshes cached timestamps while running. Use Get methods for fresh readings, or Update methods to refresh the caches explicitly.</remarks>
 public static class Mics
 {
+    /// <summary>
+    /// The default tolerance of <see cref="MicsRange.IsWithinMargin(long, long)"/> (5 seconds).
+    /// </summary>
     public const long DefaultMarginMics = MicsPerSecond * 5; // 5 seconds
+
+    /// <summary>
+    /// The default update interval (100 milliseconds).
+    /// </summary>
     public const long DefaultUpdateIntervalMics = MicsPerMillisecond * 100; // 100 milliseconds
+
+    /// <summary>
+    /// The number of microseconds in 365 days.
+    /// </summary>
     public const long MicsPerYear = 31_536_000_000_000;
+
+    /// <summary>
+    /// The number of microseconds in a day.
+    /// </summary>
     public const long MicsPerDay = 86_400_000_000;
+
+    /// <summary>
+    /// The number of microseconds in an hour.
+    /// </summary>
     public const long MicsPerHour = 3_600_000_000;
+
+    /// <summary>
+    /// The number of microseconds in a minute.
+    /// </summary>
     public const long MicsPerMinute = 60_000_000;
+
+    /// <summary>
+    /// The number of microseconds in a second.
+    /// </summary>
     public const long MicsPerSecond = 1_000_000;
+
+    /// <summary>
+    /// The number of microseconds in a millisecond.
+    /// </summary>
     public const long MicsPerMillisecond = 1_000;
+
+    /// <summary>
+    /// The number of microseconds in a nanosecond.
+    /// </summary>
     public const double MicsPerNanosecond = 0.001d;
+
+    /// <summary>
+    /// The factor that converts a <see cref="Stopwatch"/> timestamp to microseconds.
+    /// </summary>
     public static readonly double TimestampToMics;
     private static readonly long FixedMics; // Fixed mics at application startup.
     private static long fastSystemMics;
@@ -71,14 +110,34 @@ public static class Mics
     /// </summary>
     public static long FastCorrected => fastCorrectedMics;
 
+    /// <summary>
+    /// Refreshes <see cref="FastSystem"/>.
+    /// </summary>
+    /// <returns>The new value.</returns>
     public static long UpdateFastSystem() => fastSystemMics = GetSystem();
 
+    /// <summary>
+    /// Refreshes <see cref="FastApplication"/>.
+    /// </summary>
+    /// <returns>The new value.</returns>
     public static long UpdateFastApplication() => fastApplicationMics = GetApplication();
 
+    /// <summary>
+    /// Refreshes <see cref="FastUtcNow"/>.
+    /// </summary>
+    /// <returns>The new value.</returns>
     public static long UpdateFastUtcNow() => fastUtcNowMics = GetUtcNow();
 
+    /// <summary>
+    /// Refreshes <see cref="FastFixedUtcNow"/>.
+    /// </summary>
+    /// <returns>The new value.</returns>
     public static long UpdateFastFixedUtcNow() => fastFixedUtcNowMics = GetFixedUtcNow();
 
+    /// <summary>
+    /// Refreshes <see cref="FastCorrected"/>.
+    /// </summary>
+    /// <returns>The new value.</returns>
     public static long UpdateFastCorrected()
     {
         fastCorrectedMics = GetCorrected();
@@ -97,6 +156,10 @@ public static class Mics
         return fastCorrectedMics;
     }
 
+    /// <summary>
+    /// Creates an id that is unique within the process. Ids always increase, and they are based on the corrected time in microseconds.
+    /// </summary>
+    /// <returns>The id.</returns>
     public static long GetMicsId()
     {
         return Interlocked.Increment(ref micsId);

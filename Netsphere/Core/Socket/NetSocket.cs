@@ -1,10 +1,6 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System.Diagnostics.CodeAnalysis;
-using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Runtime.Intrinsics.Arm;
-using System.Runtime.Versioning;
 using Netsphere.Packet;
 
 namespace Netsphere.Core;
@@ -19,46 +15,62 @@ public sealed class NetSocket
         public static void Process(object? parameter)
         {
             var core = (RecvCore)parameter!;
-
-            IPEndPoint anyEP;
-            if (core.addressFamily == AddressFamily.InterNetwork)
-            {
-                anyEP = new IPEndPoint(IPAddress.Any, 0); // IPEndPoint.MinPort
-            }
-            else
-            {
-                anyEP = new IPEndPoint(IPAddress.IPv6Any, 0); // IPEndPoint.MinPort
-            }
+            var socket = core.udp.Client;
+            var remoteAddress = new SocketAddress(socket.AddressFamily);
+            var remoteAddressSize = remoteAddress.Size;
+            var socketAddressCache = new SocketAddressCache();
+            var healthCheckMics = 0L;
+            var healthCheckCount = 0;
 
             BytePool.RentedArray? rentArray = null;
             while (core.CanContinue)
             {
-                var udp = core.udp;
-
                 try
                 {// nspi 10^5
-                    var remoteEP = (EndPoint)anyEP;
+                    if (socket.Available == 0 && !socket.Poll(ReceiveTimeout * 1_000, SelectMode.SelectRead))
+                    {// No packet has arrived. Unlike a receive timeout, this does not throw an exception.
+                        continue;
+                    }
+
                     rentArray ??= PacketPool.Rent();
-                    var received = udp.Client.ReceiveFrom(rentArray.Array, 0, rentArray.Array.Length, SocketFlags.None, ref remoteEP);
+                    remoteAddress.Size = remoteAddressSize;
+                    var received = socket.ReceiveFrom(rentArray.Array, SocketFlags.None, remoteAddress);
                     // var vt = await udp.Client.ReceiveFromAsync(arrayOwner.ByteArray.AsMemory(), SocketFlags.None, remoteEP, core.CancellationToken);
                     if (NetConstants.LogLowLevelNet)
                     {
                         // core.socket.netTerminal.UnitLogger.Get<NetSocket>(LogLevel.Debug)?.Log($"Receive actual {received}");
                     }
 
-                    if (received < PacketHeader.Length &&
-                        remoteEP is IPEndPoint endpoint)
+                    if (received > NetConstants.MaxPacketLength)
                     {
+                        continue;
+                    }
+
+                    var endpoint = socketAddressCache.GetEndPoint(remoteAddress);
+                    if (received < PacketHeader.Length)
+                    {
+                        var currentMics = Mics.GetSystem();
+                        if (currentMics - healthCheckMics >= HealthCheckIntervalMics)
+                        {
+                            healthCheckMics = currentMics;
+                            healthCheckCount = 0;
+                        }
+
                         var address = new NetAddress(endpoint.Address, (ushort)endpoint.Port);
-                        if (address.IsPrivateOrLocalLoopbackAddress())
-                        {// Healthcheck
-                            udp.Client.SendTo(rentArray.AsSpan(0, received), endpoint);
+                        if (healthCheckCount < MaxHealthChecksPerInterval && address.IsPrivateOrLocalLoopbackAddress())
+                        {// Healthcheck. The limit ends an exchange with another node that also returns every short datagram.
+                            healthCheckCount++;
+                            socket.SendTo(rentArray.AsSpan(0, received), SocketFlags.None, remoteAddress);
                         }
                     }
-                    else if (received <= NetConstants.MaxPacketLength)
+                    else
                     {
-                        core.socket.netTerminal.ProcessReceive((IPEndPoint)remoteEP, rentArray, received);
+                        core.socket.netTerminal.ProcessReceive(endpoint, rentArray, received);
                     }
+                }
+                catch (ObjectDisposedException)
+                {// The socket has been closed.
+                    break;
                 }
                 catch
                 {
@@ -82,14 +94,16 @@ public sealed class NetSocket
             this.Thread.IsBackground = true;
             this.socket = socket;
             this.udp = udp;
-            this.addressFamily = udp.Client.AddressFamily;
         }
 
         private readonly NetSocket socket;
         private readonly UdpClient udp;
-        private readonly AddressFamily addressFamily;
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="NetSocket"/> class. The library creates it.
+    /// </summary>
+    /// <param name="netTerminal">The terminal that processes the received packets.</param>
     public NetSocket(NetTerminal netTerminal)
     {
         this.netTerminal = netTerminal;
@@ -102,6 +116,8 @@ public sealed class NetSocket
 #pragma warning restore SA1401 // Fields should be private
 
     private const int ReceiveTimeout = 100;
+    private const int MaxHealthChecksPerInterval = 100;
+    private const long HealthCheckIntervalMics = 1_000_000; // 1s
     private const int SendBufferSize = 1 * 1024 * 1024;
     private const int ReceiveBufferSize = 4 * 1024 * 1024;
 

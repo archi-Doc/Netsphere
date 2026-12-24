@@ -41,6 +41,8 @@ internal partial class SendGene
 
     internal object? Node; // using (this.CongestionControl.lockObject.EnterScope())
 
+    internal int Taichi; // using (this.CongestionControl.lockObject.EnterScope()), NoCongestionControl: the multiplier of the retransmission timeout.
+
     public bool CanSend
         => this.SendTransmission.Mode != NetTransmissionMode.Disposed &&
         this.SendTransmission.Connection.CurrentState == Connection.State.Open;

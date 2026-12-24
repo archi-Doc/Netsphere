@@ -9,24 +9,35 @@ using Netsphere.Packet;
 namespace Netsphere;
 
 /// <summary>
-/// Provides RPC, block, and stream operations over a client connection.
+/// Represents the client side of a connection, which calls services and exchanges blocks and streams.
 /// </summary>
-/// <remarks>Connect may return a shared instance. Dispose each acquired connection reference once; calls may overlap.</remarks>
+/// <remarks>
+/// Get a connection from <see cref="NetTerminal.Connect"/>, which can return the same instance to several callers. Dispose it once for each successful call.<br/>
+/// Operations can overlap, up to <see cref="ConnectionAgreement.MaxTransmissions"/>. Further operations wait.
+/// </remarks>
 [ValueLinkObject(Isolation = IsolationLevel.Serializable, Restricted = true)]
 public sealed partial class ClientConnection : Connection, IClientConnectionInternal, IEquatable<ClientConnection>, IComparable<ClientConnection>
 {
     #region FieldAndProperty
 
+    /// <inheritdoc/>
     public override bool IsClient => true;
 
+    /// <inheritdoc/>
     public override bool IsServer => false;
 
+    /// <summary>
+    /// Gets the server side of this connection, or <see langword="null"/> until <see cref="PrepareBidirectionalConnection"/> is called.
+    /// </summary>
     public ServerConnection? BidirectionalConnection
     {
         get => Volatile.Read(ref this.bidirectionalConnection);
         internal set => Interlocked.Exchange(ref this.bidirectionalConnection, value);
     } // lock (this.ConnectionTerminal.serverConnections.SyncObject)
 
+    /// <summary>
+    /// Gets a token that is canceled when the connection is closed or disposed. A reopened connection has a new token.
+    /// </summary>
     public CancellationToken CancellationToken => this.cts.Token;
 
     private CancellationTokenSource cts = new();
@@ -54,18 +65,39 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         this.BidirectionalConnection = serverConnection;
     }
 
+    /// <summary>
+    /// Releases one reference acquired by <see cref="NetTerminal.Connect(NetNode, Connection.ConnectMode, int, EndpointResolution)"/>.
+    /// </summary>
+    /// <remarks>The connection is closed when its last reference is released. Call this method once for each successful <c>Connect</c>, even when several calls returned the same instance.</remarks>
     public override void Dispose()
     {
         this.ConnectionTerminal.CloseInternal(this, true, releaseReference: true);
     }
 
+    /// <summary>
+    /// Gets the context of this connection, for example to read the authentication token.
+    /// </summary>
+    /// <returns>The context created by <see cref="NetUnit.NewClientConnectionContext"/>.</returns>
     public ClientConnectionContext GetContext()
         => this.context;
 
+    /// <summary>
+    /// Gets the context of this connection as an application-defined type.
+    /// </summary>
+    /// <typeparam name="TContext">The type created by <see cref="NetUnit.NewClientConnectionContext"/>.</typeparam>
+    /// <returns>The context.</returns>
+    /// <exception cref="InvalidCastException">The context has another type.</exception>
     public TContext GetContext<TContext>()
         where TContext : ClientConnectionContext
         => (TContext)this.context;
 
+    /// <summary>
+    /// Creates a proxy that calls a service of the connected node.
+    /// </summary>
+    /// <typeparam name="TService">The service interface marked with <see cref="NetServiceAttribute"/>.</typeparam>
+    /// <returns>A lightweight generated proxy bound to this connection. It can be kept and shared by concurrent callers.</returns>
+    /// <remarks>This method does not communicate. A call returns <see cref="NetResult.NoNetService"/> (or the default value of <c>Task&lt;T&gt;</c> methods) when the service is not enabled on the connected node.</remarks>
+    /// <exception cref="InvalidOperationException">The source generator has not generated a proxy for the interface.</exception>
     public TService GetService<TService>()
         where TService : INetService
         => StaticNetService.CreateFrontend<TService>(this);
@@ -86,7 +118,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             return;
         }
 
-        while (await this.NetTerminal.Delay100ms(cancellationToken))
+        while (await this.NetTerminal.Delay100ms(cancellationToken).ConfigureAwait(false))
         {
             if (this.ReceiveTransmissionsCount == 0)
             {
@@ -95,6 +127,14 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         }
     }
 
+    /// <summary>
+    /// Sends a serialized block to the <see cref="INetResponder"/> with the same data id, and waits until it has been delivered.
+    /// </summary>
+    /// <typeparam name="TSend">The type of the data. It must be serializable by Tinyhand.</typeparam>
+    /// <param name="data">The data to send.</param>
+    /// <param name="dataId">The data id of the responder. Unlike the other methods, zero is sent as it is.</param>
+    /// <param name="cancellationToken">Stops the local wait.</param>
+    /// <returns><see cref="NetResult.Success"/> after the peer acknowledged the whole block. It does not tell whether the data was processed.</returns>
     public async Task<NetResult> Send<TSend>(TSend data, ulong dataId = 0, CancellationToken cancellationToken = default)
     {
         if (!this.IsActive)
@@ -113,7 +153,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             if (transmissionAndTimeout.Transmission is null)
             {
                 rentMemory.Return();
-                return NoTransmissionResult(cancellationToken);
+                return this.NoTransmissionResult(cancellationToken);
             }
 
             var tcs = new TaskCompletionSource<NetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -141,6 +181,15 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         }
     }
 
+    /// <summary>
+    /// Sends a serialized block to the <see cref="INetResponder"/> with the same data id, and receives its response.
+    /// </summary>
+    /// <typeparam name="TSend">The type of the request. It must be serializable by Tinyhand.</typeparam>
+    /// <typeparam name="TReceive">The type of the response. Specify <see cref="NetResult"/> to receive only the result.</typeparam>
+    /// <param name="data">The request.</param>
+    /// <param name="dataId">The data id of the responder, or zero to use the id derived from both types, which <see cref="SyncResponder{TSend, TReceive}"/> and <see cref="AsyncResponder{TSend, TReceive}"/> use.</param>
+    /// <param name="cancellationToken">Stops the local wait. The peer may still process the request.</param>
+    /// <returns>The result and the response. <see cref="NetResult.Timeout"/> is also returned when no responder is registered for the id.</returns>
     public async Task<NetResultAndValue<TReceive>> SendAndReceive<TSend, TReceive>(TSend data, ulong dataId = 0, CancellationToken cancellationToken = default)
     {
         if (!this.IsActive)
@@ -161,7 +210,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             if (transmissionAndTimeout.Transmission is null)
             {
                 rentMemory.Return();
-                return new(NoTransmissionResult(cancellationToken));
+                return new(this.NoTransmissionResult(cancellationToken));
             }
 
             var tcs = new TaskCompletionSource<NetResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -170,7 +219,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
                 if (receiveTransmission is null)
                 {
                     rentMemory.Return();
-                    return new(NetResult.NoTransmission);
+                    return new(this.NoTransmissionResult(cancellationToken));
                 }
 
                 var result = transmissionAndTimeout.Transmission.SendBlock(0, dataId, rentMemory, default);
@@ -287,6 +336,12 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         return (NetResult.Success, new SendStream(transmissionAndTimeout.Transmission, maxLength, dataId));
     }*/
 
+    /// <summary>
+    /// Opens a stream to a service method. Generated proxies call this method; applications usually call the service method instead.
+    /// </summary>
+    /// <param name="maxLength">The maximum number of bytes to send. It must not exceed <see cref="ConnectionAgreement.MaxStreamLength"/> of the connection.</param>
+    /// <param name="dataId">The id of the service method. Streams from a client are not delivered to responders.</param>
+    /// <returns>The result, and the stream if successful.</returns>
     public (NetResult Result, SendStream? Stream) SendStream(long maxLength, ulong dataId = 0)
     {
         var r = this.PrepareSendStream(maxLength);
@@ -298,6 +353,13 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         return new(NetResult.Success, new SendStream(r.SendTransmission, maxLength, dataId));
     }
 
+    /// <summary>
+    /// Opens a stream to a service method that responds after the stream. Generated proxies call this method; applications usually call the service method instead.
+    /// </summary>
+    /// <typeparam name="TReceive">The type of the response.</typeparam>
+    /// <param name="maxLength">The maximum number of bytes to send. It must not exceed <see cref="ConnectionAgreement.MaxStreamLength"/> of the connection.</param>
+    /// <param name="dataId">The id of the service method.</param>
+    /// <returns>The result, and the stream if successful.</returns>
     public (NetResult Result, SendStreamAndReceive<TReceive>? Stream) SendStreamAndReceive<TReceive>(long maxLength, ulong dataId = 0)
     {
         var r = this.PrepareSendStream(maxLength);
@@ -309,6 +371,14 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         return new(NetResult.Success, new SendStreamAndReceive<TReceive>(r.SendTransmission, maxLength, dataId));
     }
 
+    /// <summary>
+    /// Opens a stream to a service method and sends the arguments of the method as its first block. Generated proxies call this method; applications usually call the service method instead.
+    /// </summary>
+    /// <typeparam name="TSend">The type of the first block.</typeparam>
+    /// <param name="data">The first block.</param>
+    /// <param name="maxLength">The maximum number of bytes to send after the first block. The size of the first block counts toward <see cref="ConnectionAgreement.MaxStreamLength"/>.</param>
+    /// <param name="dataId">The id of the service method.</param>
+    /// <returns>The result, and the stream if successful.</returns>
     public async Task<(NetResult Result, SendStream? Stream)> SendBlockAndStream<TSend>(TSend data, long maxLength, ulong dataId = 0)
     {
         if (!NetHelper.TrySerializeWithLength(data, out var rentMemory))
@@ -348,6 +418,15 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         }
     }
 
+    /// <summary>
+    /// Opens a stream to a service method that responds after the stream, and sends the arguments of the method as its first block. Generated proxies call this method; applications usually call the service method instead.
+    /// </summary>
+    /// <typeparam name="TSend">The type of the first block.</typeparam>
+    /// <typeparam name="TReceive">The type of the response.</typeparam>
+    /// <param name="data">The first block.</param>
+    /// <param name="maxLength">The maximum number of bytes to send after the first block. The size of the first block counts toward <see cref="ConnectionAgreement.MaxStreamLength"/>.</param>
+    /// <param name="dataId">The id of the service method.</param>
+    /// <returns>The result, and the stream if successful.</returns>
     public async Task<(NetResult Result, SendStreamAndReceive<TReceive>? Stream)> SendBlockAndStreamAndReceive<TSend, TReceive>(TSend data, long maxLength, ulong dataId = 0)
     {
         if (!NetHelper.TrySerializeWithLength(data, out var rentMemory))
@@ -387,6 +466,14 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         }
     }
 
+    /// <summary>
+    /// Sends a serialized block to the <see cref="INetResponder"/> with the same data id, and receives a stream as its response.
+    /// </summary>
+    /// <typeparam name="TSend">The type of the request. It must be serializable by Tinyhand.</typeparam>
+    /// <param name="packet">The request.</param>
+    /// <param name="dataId">The data id of the responder.</param>
+    /// <param name="cancellationToken">Stops the local wait for the stream. The peer may still process the request.</param>
+    /// <returns>The result, and the stream if successful. Read it until <see cref="NetResult.Completed"/> is returned, or cancel a read to abandon it.</returns>
     public async Task<(NetResult Result, ReceiveStream? Stream)> SendAndReceiveStream<TSend>(TSend packet, ulong dataId = 0, CancellationToken cancellationToken = default)
     {
         if (!this.IsActive)
@@ -407,7 +494,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             if (transmissionAndTimeout.Transmission is null)
             {
                 rentMemory.Return();
-                return (NoTransmissionResult(cancellationToken), default);
+                return (this.NoTransmissionResult(cancellationToken), default);
             }
 
             var tcs = new TaskCompletionSource<NetResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -415,7 +502,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             if (receiveTransmission is null)
             {
                 rentMemory.Return();
-                return (NetResult.NoTransmission, default);
+                return (this.NoTransmissionResult(cancellationToken), default);
             }
 
             var result = transmissionAndTimeout.Transmission.SendBlock(0, dataId, rentMemory, default);
@@ -433,7 +520,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
                 {// Failure or not stream.
                     response.Return();
                     receiveTransmission.Dispose();
-                    return new(response.Result, default);
+                    return new(response.IsFailure ? response.Result : NetResult.InvalidData, default);
                 }
             }
             catch (TimeoutException)
@@ -531,7 +618,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         {
             if (transmissionAndTimeout.Transmission is null)
             {
-                return new(NoTransmissionResult(cancellationToken), 0, default);
+                return new(this.NoTransmissionResult(cancellationToken), 0, default);
             }
 
             var tcs = new TaskCompletionSource<NetResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -539,7 +626,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             {
                 if (receiveTransmission is null)
                 {
-                    return new(NetResult.NoTransmission, 0, default);
+                    return new(this.NoTransmissionResult(cancellationToken), 0, default);
                 }
 
                 var result = transmissionAndTimeout.Transmission.SendBlock(1, dataId, data, default);
@@ -581,7 +668,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         var sendTransmission = this.TryCreateSendTransmission(); // A Transmission that was not released because sending did not complete will be released when the Connection is closed or when ConnectionTerminal.Clean() is called.
         if (sendTransmission is null)
         {
-            channel.Invoke(NetResult.NoTransmission);
+            channel.Invoke(this.NoTransmissionResult());
             return;
         }
 
@@ -589,7 +676,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         if (receiveTransmission is null)
         {
             sendTransmission.Dispose();
-            channel.Invoke(NetResult.NoTransmission);
+            channel.Invoke(this.NoTransmissionResult());
             return;
         }
 
@@ -615,14 +702,14 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         {
             if (transmissionAndTimeout.Transmission is null)
             {
-                return (NoTransmissionResult(cancellationToken), default);
+                return (this.NoTransmissionResult(cancellationToken), default);
             }
 
             var tcs = new TaskCompletionSource<NetResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
             receiveTransmission = this.TryCreateReceiveTransmission(transmissionAndTimeout.Transmission.TransmissionId, tcs);
             if (receiveTransmission is null)
             {
-                return (NetResult.NoTransmission, default);
+                return (this.NoTransmissionResult(cancellationToken), default);
             }
 
             var result = transmissionAndTimeout.Transmission.SendBlock(1, dataId, data, default);
@@ -639,7 +726,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
                 {// Failure or not stream.
                     response.Return();
                     receiveTransmission.Dispose();
-                    return new(response.Result, default);
+                    return new(response.IsFailure ? response.Result : NetResult.InvalidData, default);
                 }
             }
             catch (TimeoutException)
@@ -750,9 +837,20 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         }
     }
 
+    /// <summary>
+    /// Gets the server side of this connection, which lets the connected node call services of this node.
+    /// </summary>
+    /// <returns>The server connection. Repeated calls return the same instance while the connection is open.</returns>
+    /// <remarks>No service is enabled on it. Call <see cref="ServerConnectionContext.EnableNetService{TService}"/> of its context for each service that the connected node may call, and do so before the node is asked to call back.</remarks>
+    /// <exception cref="ObjectDisposedException">The connection is closed.</exception>
     public ServerConnection PrepareBidirectionalConnection()
         => this.ConnectionTerminal.PrepareBidirectionalConnection(this);
 
+    /// <summary>
+    /// Determines whether both instances have the same connection id.
+    /// </summary>
+    /// <param name="other">The connection to compare.</param>
+    /// <returns><see langword="true"/> if the ids are equal.</returns>
     public bool Equals(ClientConnection? other)
     {
         if (other is null)
@@ -763,9 +861,15 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         return this.ConnectionId == other.ConnectionId;
     }
 
+    /// <inheritdoc/>
     public override int GetHashCode()
         => (int)this.ConnectionId;
 
+    /// <summary>
+    /// Compares the connection ids.
+    /// </summary>
+    /// <param name="other">The connection to compare.</param>
+    /// <returns>A negative value, zero, or a positive value.</returns>
     public int CompareTo(ClientConnection? other)
     {
         if (other is null)
@@ -787,6 +891,9 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         }
     }
 
+    /// <summary>
+    /// Releases one reference; an alias for <see cref="Dispose"/>.
+    /// </summary>
     public void Close()
         => this.Dispose();
 
@@ -839,9 +946,15 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static NetResult NoTransmissionResult(CancellationToken cancellationToken)
-        => cancellationToken.IsCancellationRequested ? NetResult.Canceled : NetResult.NoTransmission;
+    private NetResult NoTransmissionResult(CancellationToken cancellationToken = default)
+    {// Tells why a transmission could not be created: the connection may have been closed in the meantime.
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return NetResult.Canceled;
+        }
+
+        return this.IsActive ? NetResult.NoTransmission : NetResult.Closed;
+    }
 
     private (NetResult Result, SendTransmission? SendTransmission) PrepareSendStream(long maxLength)
     {
@@ -858,7 +971,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         var transmission = this.TryCreateSendTransmission();
         if (transmission is null)
         {
-            return new(NetResult.NoTransmission, default);
+            return new(this.NoTransmissionResult(), default);
         }
 
         var result = transmission.SendStream(maxLength);

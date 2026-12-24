@@ -5,7 +5,7 @@ using System.Diagnostics.CodeAnalysis;
 namespace Netsphere.Service;
 
 /// <summary>
-/// Controls which registered services are enabled by default for new server connections.
+/// Controls which services a client can call when it has connected. No service is enabled by default.
 /// </summary>
 public sealed class ServiceControl
 {
@@ -31,6 +31,12 @@ public sealed class ServiceControl
 
     #endregion
 
+    /// <summary>
+    /// Enables a registered service for connections that are established from now on. No service is enabled by default, so a server calls this method for each service before clients connect.
+    /// </summary>
+    /// <typeparam name="TNetService">The service interface.</typeparam>
+    /// <exception cref="InvalidOperationException">The service is not registered.</exception>
+    /// <remarks>Its implementation must be registered (see <see cref="INetsphereUnitContext"/>). To change the services of a single connection, use <see cref="ServerConnectionContext"/>.</remarks>
     public void EnableNetService<TNetService>()
         where TNetService : class, INetService
     {
@@ -46,6 +52,11 @@ public sealed class ServiceControl
         }
     }
 
+    /// <summary>
+    /// Disables a service for connections that are established from now on. A connection can still enable it, for example after authentication.
+    /// </summary>
+    /// <typeparam name="TNetService">The service interface.</typeparam>
+    /// <returns><see langword="true"/> if the service was enabled.</returns>
     public bool DisableService<TNetService>()
         where TNetService : class, INetService
     {

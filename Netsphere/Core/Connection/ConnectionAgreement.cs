@@ -10,11 +10,17 @@ namespace Netsphere;
 [TinyhandObject]
 public partial record ConnectionAgreement
 {
+    /// <summary>
+    /// Provides the default values. Do not modify this shared instance; configure <see cref="NetBase.DefaultAgreement"/> instead.
+    /// </summary>
     public static readonly ConnectionAgreement Default = new();
     internal const ulong UpdateId = 0x54074a0294a59b25;
     internal const ulong BidirectionalId = 0x7432bf385bf192da;
     internal const ulong AuthenticationTokenId = 0xa0637663baed28e9;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ConnectionAgreement"/> class. It has the default values described by each property.
+    /// </summary>
     public ConnectionAgreement()
     {
         this.MaxTransmissions = 4; // 4 transmissions
@@ -90,20 +96,35 @@ public partial record ConnectionAgreement
     }
 
     /// <summary>
-    /// Gets or sets a value indicating whether to enable bidirectional connections.
+    /// Gets or sets a value indicating whether the server may call services of the client. It is set on both sides when <see cref="INetServiceWithConnectBidirectionally.ConnectBidirectionally"/> succeeds.
     /// </summary>
+    /// <remarks>The library does not enforce this value. The client decides with <see cref="ClientConnection.PrepareBidirectionalConnection"/> and by enabling services for the returned connection.</remarks>
     [Key(4)]
     public bool EnableBidirectionalConnection { get; set; }
 
+    /// <summary>
+    /// Gets or sets how long an idle connection is kept open, in microseconds. The default is 5 seconds.
+    /// </summary>
+    /// <remarks>A connection stays open at least as long as a request may be in progress, so a longer <see cref="TransmissionTimeout"/> also extends this period.</remarks>
     [Key(5)]
     public long MinimumConnectionRetentionMics { get; set; }
 
+    /// <summary>
+    /// Gets or sets how long an operation waits for a transmission, an acknowledgement, or a response. The default is 4 seconds. It must be positive.
+    /// </summary>
+    /// <remarks>Increase it when a service method needs more time to respond. A request, response, or stream without any progress for the longer of 5 seconds and this value plus 1 second is released.</remarks>
     [Key(6)]
     public TimeSpan TransmissionTimeout { get; set; }
 
+    /// <summary>
+    /// Gets the number of packets required for <see cref="MaxBlockSize"/>.
+    /// </summary>
     [IgnoreMember]
     public int MaxBlockGenes { get; private set; }
 
+    /// <summary>
+    /// Gets the number of packets that fit into <see cref="StreamBufferSize"/>.
+    /// </summary>
     [IgnoreMember]
     public int StreamBufferGenes { get; private set; }
 
@@ -111,6 +132,10 @@ public partial record ConnectionAgreement
     private long maxStreamLength;
     private int streamBufferSize;
 
+    /// <summary>
+    /// Raises every limit of this agreement to the value of the target if the target is higher. No limit is lowered.
+    /// </summary>
+    /// <param name="target">The requested limits, or <see langword="null"/> to change nothing.</param>
     public void AcceptAll(ConnectionAgreement? target)
     {
         if (target is null)
@@ -184,6 +209,11 @@ public partial record ConnectionAgreement
         return true;
     }
 
+    /// <summary>
+    /// Determines whether a stream of the declared length is permitted.
+    /// </summary>
+    /// <param name="maxStreamLength">The declared maximum length in bytes.</param>
+    /// <returns><see langword="true"/> if the length is not negative and does not exceed <see cref="MaxStreamLength"/>.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool CheckStreamLength(long maxStreamLength)
     {

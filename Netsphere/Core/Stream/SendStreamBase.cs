@@ -1,8 +1,6 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System;
 using System.Runtime.CompilerServices;
-using System.Threading;
 
 namespace Netsphere.Core;
 
@@ -23,16 +21,25 @@ public abstract class SendStreamBase
         if (!sendTransmission.Connection.IsServer)
         {
             this.responseSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            this.receiveTransmission = sendTransmission.Connection.TryCreateReceiveTransmission(sendTransmission.TransmissionId, this.responseSource);
+            this.receiveTransmission = sendTransmission.Connection.TryCreateReceiveTransmission(sendTransmission.TransmissionId, this.responseSource, requestStream: sendTransmission);
         }
     }
 
     internal SendTransmission SendTransmission { get; }
 
+    /// <summary>
+    /// Gets or sets the id of the service method on the client side, or the value passed to <see cref="TransmissionContext.GetSendStream(long, ulong)"/> on the server side.
+    /// </summary>
     public ulong DataId { get; protected set; }
 
+    /// <summary>
+    /// Gets the number of bytes that can still be sent.
+    /// </summary>
     public long RemainingLength { get; internal set; }
 
+    /// <summary>
+    /// Gets the number of bytes sent so far.
+    /// </summary>
     public long SentLength { get; internal set; }
 
     private readonly Task<NetResult>? sentTask;
@@ -42,31 +49,32 @@ public abstract class SendStreamBase
 
     internal void Dispose(bool disposeTransmission)
     {
-        if (!disposeTransmission && this.SendTransmission.Mode == NetTransmissionMode.Stream)
-        {
-            this.SendTransmission.TrySendControl(this, DataControl.Cancel); // Stream -> StreamCompleted
-        }
-
         if (disposeTransmission)
         {
             this.SendTransmission.Dispose();
         }
         else
         {// Delay the disposal of SendTransmission until the transmission is complete.
+            this.CancelIfIncomplete();
         }
 
         this.ReleaseResponse();
     }
 
+    /// <summary>
+    /// Aborts the stream. The peer receives <see cref="NetResult.Canceled"/>.
+    /// </summary>
+    /// <param name="cancellationToken">Stops the local operation.</param>
+    /// <returns>The result of sending the notification.</returns>
     public Task<NetResult> Cancel(CancellationToken cancellationToken = default)
         => this.SendInternal(DataControl.Cancel, ReadOnlyMemory<byte>.Empty, cancellationToken);
 
     internal async Task<NetResult> SendInternal(DataControl dataControl, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         if (this.responseSource is not null && this.receiveTransmission is null)
-        {
+        {// The connection was closed while the stream was being created.
             this.Dispose(true);
-            return NetResult.NoTransmission;
+            return NetResult.Closed;
         }
 
         var result = await this.SendTransmission.ProcessSend(this, dataControl, buffer, cancellationToken).ConfigureAwait(false);
@@ -78,7 +86,7 @@ public abstract class SendStreamBase
 
         if (result.IsError())
         {// Error
-            this.Dispose(true);
+            this.Dispose(false);
         }
         else if (dataControl == DataControl.Cancel)
         {
@@ -97,6 +105,13 @@ public abstract class SendStreamBase
     public Task<NetResult> Send(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         => this.SendInternal(DataControl.Valid, buffer, cancellationToken);
 
+    /// <summary>
+    /// Sends a serialized value with its length as a part of the stream.
+    /// </summary>
+    /// <typeparam name="TSend">The type of the value.</typeparam>
+    /// <param name="data">The value. Its serialized size must not exceed <see cref="ConnectionAgreement.MaxBlockSize"/>.</param>
+    /// <param name="cancellationToken">Stops the local operation and ends the stream.</param>
+    /// <returns>The result.</returns>
     public async Task<NetResult> SendBlock<TSend>(TSend data, CancellationToken cancellationToken = default)
     {
         if (!NetHelper.TrySerializeWithLength(data, out var rentMemory))
@@ -133,6 +148,12 @@ public abstract class SendStreamBase
         return result;
     }*/
 
+    /// <summary>
+    /// Ends the stream and waits for the response.
+    /// </summary>
+    /// <typeparam name="TReceive">The type of the response.</typeparam>
+    /// <param name="cancellationToken">Stops the local wait.</param>
+    /// <returns>The result and the response.</returns>
     protected async Task<NetResultAndValue<TReceive>> InternalComplete<TReceive>(CancellationToken cancellationToken)
     {
         if (Interlocked.Exchange(ref this.completionStarted, 1) != 0)
@@ -148,7 +169,7 @@ public abstract class SendStreamBase
         {
             if (this.responseSource is not null && this.receiveTransmission is null)
             {
-                return new(NetResult.NoTransmission);
+                return new(NetResult.Closed);
             }
 
             var result = this.sentTask is { IsCompletedSuccessfully: true } && this.sentTask.Result == NetResult.Success
@@ -184,7 +205,7 @@ public abstract class SendStreamBase
             {
                 if (receiveTransmission is null)
                 {
-                    return new(NetResult.NoTransmission);
+                    return new(NetResult.Closed);
                 }
 
                 try
@@ -227,7 +248,15 @@ public abstract class SendStreamBase
         }
         finally
         {
-            this.SendTransmission.Dispose();
+            if (cancellationToken.IsCancellationRequested)
+            {// Only the local operation has stopped: data that has been queued is still delivered.
+                this.CancelIfIncomplete();
+            }
+            else
+            {
+                this.SendTransmission.Dispose();
+            }
+
             this.receiveTransmission?.Dispose();
             if (!responseClaimed && this.responseSource is { } source)
             {
@@ -238,6 +267,34 @@ public abstract class SendStreamBase
 
     private static void ReturnUnclaimedResponse(Task<NetResponse> task)
         => _ = task.ContinueWith(static completed => completed.Result.Return(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
+
+    private void CancelIfIncomplete()
+    {// Tells the peer that the rest of the stream will not follow, so that it does not wait until its timeout.
+        var transmission = this.SendTransmission;
+        if (transmission.Mode != NetTransmissionMode.Stream)
+        {
+            return;
+        }
+
+        if (transmission.GeneSerialMax == 0 && !transmission.Connection.IsServer)
+        {// The peer does not know this stream yet.
+            transmission.Dispose();
+        }
+        else if (!transmission.TrySendControl(this, DataControl.Cancel))
+        {// The send window is full.
+            _ = this.CancelWhenPossible();
+        }
+    }
+
+    private async Task CancelWhenPossible()
+    {
+        using var timeout = new CancellationTokenSource(NetConstants.DefaultTransmissionTimeout);
+        var result = await this.SendTransmission.ProcessSend(this, DataControl.Cancel, ReadOnlyMemory<byte>.Empty, timeout.Token).ConfigureAwait(false);
+        if (result.IsError())
+        {
+            this.SendTransmission.Dispose();
+        }
+    }
 
     private void ReleaseResponse()
     {

@@ -5,12 +5,20 @@ using System.Diagnostics.CodeAnalysis;
 namespace Netsphere.Crypto;
 
 /// <summary>
-/// Maps identifiers and signature public keys to short text aliases.
+/// Registers short names for identifiers and public keys. The text conversion uses the names instead of the keys.
 /// </summary>
 public class Alias : IConversionOptions
-{// Identifier/PublicKey <-> Alias
+{
+    // Identifier/PublicKey <-> Alias
+
+    /// <summary>
+    /// The maximum length of an alias.
+    /// </summary>
     public const int MaxAliasLength = 16; // Must be set to RawPublicKeyLengthInBase64 or less.
 
+    /// <summary>
+    /// Gets the shared instance. Pass it as <see cref="IConversionOptions"/> to use its aliases in text conversions.
+    /// </summary>
     public static Alias Instance { get; } = new();
 
     private readonly Lock lockPublicKey = new();
@@ -21,6 +29,11 @@ public class Alias : IConversionOptions
     private readonly UnorderedMapSlim<Identifier, string> identifierToAliasMap = new();
     private readonly Utf16UnorderedMap<Identifier> aliasToIdentifierMap = new();
 
+    /// <summary>
+    /// Determines whether a text can be an alias.
+    /// </summary>
+    /// <param name="alias">The text.</param>
+    /// <returns><see langword="true"/> if the text starts with an ASCII letter, has only ASCII letters, digits, or underscores, and is not longer than <see cref="MaxAliasLength"/>.</returns>
     public static bool IsValid(ReadOnlySpan<char> alias)
     {
         if (alias.Length == 0 ||
@@ -51,6 +64,12 @@ public class Alias : IConversionOptions
             => (uint)(c - 'A') <= ('Z' - 'A') || (uint)(c - 'a') <= ('z' - 'a') || (uint)(c - '0') <= ('9' - '0');
     }
 
+    /// <summary>
+    /// Assigns an alias to an identifier. Existing assignments of both are replaced.
+    /// </summary>
+    /// <param name="alias">The alias.</param>
+    /// <param name="identifier">The identifier.</param>
+    /// <exception cref="ArgumentException">The alias is not valid (<see cref="IsValid"/>).</exception>
     public void Add(string alias, Identifier identifier)
     {
         if (!IsValid(alias))
@@ -75,6 +94,12 @@ public class Alias : IConversionOptions
         }
     }
 
+    /// <summary>
+    /// Assigns an alias to an identifier. Nothing is changed if the alias or the identifier is already assigned.
+    /// </summary>
+    /// <param name="alias">The alias.</param>
+    /// <param name="identifier">The identifier.</param>
+    /// <exception cref="ArgumentException">The alias is not valid (<see cref="IsValid"/>).</exception>
     public void TryAdd(string alias, Identifier identifier)
     {
         if (!IsValid(alias))
@@ -93,6 +118,12 @@ public class Alias : IConversionOptions
         }
     }
 
+    /// <summary>
+    /// Assigns an alias to a public key. Existing assignments of both are replaced.
+    /// </summary>
+    /// <param name="alias">The alias.</param>
+    /// <param name="publicKey">The public key.</param>
+    /// <exception cref="ArgumentException">The alias is not valid (<see cref="IsValid"/>).</exception>
     public void Add(string alias, SignaturePublicKey publicKey)
     {
         if (!IsValid(alias))
@@ -117,6 +148,12 @@ public class Alias : IConversionOptions
         }
     }
 
+    /// <summary>
+    /// Assigns an alias to a public key. Nothing is changed if the alias or the public key is already assigned.
+    /// </summary>
+    /// <param name="alias">The alias.</param>
+    /// <param name="publicKey">The public key.</param>
+    /// <exception cref="ArgumentException">The alias is not valid (<see cref="IsValid"/>).</exception>
     public void TryAdd(string alias, SignaturePublicKey publicKey)
     {
         if (!IsValid(alias))
@@ -135,6 +172,11 @@ public class Alias : IConversionOptions
         }
     }
 
+    /// <summary>
+    /// Removes the alias of a public key.
+    /// </summary>
+    /// <param name="publicKey">The public key.</param>
+    /// <returns><see langword="true"/> if the public key had an alias.</returns>
     public bool Remove(SignaturePublicKey publicKey)
     {
         using (this.lockPublicKey.EnterScope())
@@ -151,6 +193,11 @@ public class Alias : IConversionOptions
         }
     }
 
+    /// <summary>
+    /// Removes the alias of an identifier.
+    /// </summary>
+    /// <param name="identifier">The identifier.</param>
+    /// <returns><see langword="true"/> if the identifier had an alias.</returns>
     public bool Remove(Identifier identifier)
     {
         using (this.lockIdentifier.EnterScope())
@@ -167,6 +214,9 @@ public class Alias : IConversionOptions
         }
     }
 
+    /// <summary>
+    /// Removes the aliases of all public keys.
+    /// </summary>
     public void ClearPublicKeyAlias()
     {
         using (this.lockPublicKey.EnterScope())
@@ -176,6 +226,9 @@ public class Alias : IConversionOptions
         }
     }
 
+    /// <summary>
+    /// Removes the aliases of all identifiers.
+    /// </summary>
     public void ClearIdentifierAlias()
     {
         using (this.lockIdentifier.EnterScope())
@@ -185,6 +238,12 @@ public class Alias : IConversionOptions
         }
     }
 
+    /// <summary>
+    /// Gets the alias of a public key.
+    /// </summary>
+    /// <param name="publicKey">The public key.</param>
+    /// <param name="alias">The alias.</param>
+    /// <returns><see langword="true"/> if the public key has an alias.</returns>
     public bool TryGetAliasFromPublicKey(SignaturePublicKey publicKey, [MaybeNullWhen(false)] out string alias)
     {
         using (this.lockPublicKey.EnterScope())
@@ -193,6 +252,12 @@ public class Alias : IConversionOptions
         }
     }
 
+    /// <summary>
+    /// Gets the public key of an alias.
+    /// </summary>
+    /// <param name="alias">The alias.</param>
+    /// <param name="publicKey">The public key.</param>
+    /// <returns><see langword="true"/> if the alias is assigned to a public key.</returns>
     public bool TryGetPublicKeyFromAlias(ReadOnlySpan<char> alias, out SignaturePublicKey publicKey)
     {
         using (this.lockPublicKey.EnterScope())
@@ -201,6 +266,12 @@ public class Alias : IConversionOptions
         }
     }
 
+    /// <summary>
+    /// Gets the alias of an identifier.
+    /// </summary>
+    /// <param name="identifier">The identifier.</param>
+    /// <param name="alias">The alias.</param>
+    /// <returns><see langword="true"/> if the identifier has an alias.</returns>
     public bool TryGetAliasFromIdentifier(Identifier identifier, [MaybeNullWhen(false)] out string alias)
     {
         using (this.lockIdentifier.EnterScope())
@@ -209,6 +280,12 @@ public class Alias : IConversionOptions
         }
     }
 
+    /// <summary>
+    /// Gets the identifier of an alias.
+    /// </summary>
+    /// <param name="alias">The alias.</param>
+    /// <param name="identifier">The identifier.</param>
+    /// <returns><see langword="true"/> if the alias is assigned to an identifier.</returns>
     public bool TryGetIdentifierFromAlias(ReadOnlySpan<char> alias, out Identifier identifier)
     {
         using (this.lockIdentifier.EnterScope())

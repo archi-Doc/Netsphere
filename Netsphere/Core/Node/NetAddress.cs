@@ -1,25 +1,39 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System;
 using System.Diagnostics.CodeAnalysis;
-using System.Net;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
-using Tinyhand.Tree;
 
 namespace Netsphere;
 
 /// <summary>
-/// Stores IPv4 and IPv6 addresses, a shared port, and an optional relay identifier.
+/// Represents the address of a node: an IPv4 address, an IPv6 address, or both with the same port, and an optional relay id.
 /// </summary>
+/// <remarks>Text forms: <c>192.0.2.1:1981</c>, <c>[2001:db8::1]:1981</c>, <c>192.0.2.1:1981[2001:db8::1]:1981</c>, and with a relay id <c>123&amp;192.0.2.1:1981</c>.</remarks>
 [TinyhandObject]
 public readonly partial record struct NetAddress : IStringConvertible<NetAddress>, IValidatable // , IEquatable<NetAddress>
-{// 24 bytes. IEquatable<NetAddress> -> record struct
+{
+    // 24 bytes. IEquatable<NetAddress> -> record struct
+
+    /// <summary>
+    /// The character that separates the relay id from the address in the text form.
+    /// </summary>
     public const char RelayIdSeparator = '&';
+
+    /// <summary>
+    /// Represents the relay itself instead of an address behind it. It is used for packets that are addressed to a relay of a circuit.
+    /// </summary>
     public static readonly NetAddress Relay = new(0, 0, 0, 1);
 
+    /// <summary>
+    /// Gets or sets a value indicating whether <see cref="Validate()"/> also accepts private and other non-public addresses. Use it only for tests. The setting affects the whole process.
+    /// </summary>
     public static bool SkipValidation { get; set; }
 
+    /// <summary>
+    /// Determines whether an IP address is a public unicast address.
+    /// </summary>
+    /// <param name="ipAddress">The IP address.</param>
+    /// <returns><see langword="false"/> for loopback, private, shared (100.64.0.0/10), link-local, multicast, reserved, and documentation addresses.</returns>
     public static bool Validate(IPAddress ipAddress)
     {
         Span<byte> span = stackalloc byte[16];
@@ -46,21 +60,44 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         return false;
     }
 
+    /// <summary>
+    /// The outer relay id of the relay at this address, or zero if the address does not point to a relay.
+    /// </summary>
     [Key(0)]
     public readonly RelayId RelayId; // 2 bytes
 
+    /// <summary>
+    /// The UDP port, shared by both address families.
+    /// </summary>
     [Key(1)]
     public readonly ushort Port; // 2 bytes
 
+    /// <summary>
+    /// The IPv4 address in network byte order, or zero.
+    /// </summary>
     [Key(2)]
     public readonly uint Address4; // 4 bytes
 
+    /// <summary>
+    /// The first half of the IPv6 address in network byte order.
+    /// </summary>
     [Key(3)]
     public readonly ulong Address6A; // 8 bytes
 
+    /// <summary>
+    /// The second half of the IPv6 address in network byte order.
+    /// </summary>
     [Key(4)]
     public readonly ulong Address6B; // 8 bytes
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="NetAddress"/> struct. It has the specified values.
+    /// </summary>
+    /// <param name="relayId">The relay id, or zero.</param>
+    /// <param name="address4">The IPv4 address, or zero.</param>
+    /// <param name="address6a">The first half of the IPv6 address, or zero.</param>
+    /// <param name="address6b">The second half of the IPv6 address, or zero.</param>
+    /// <param name="port">The UDP port.</param>
     public NetAddress(RelayId relayId, uint address4, ulong address6a, ulong address6b, ushort port)
     {
         this.RelayId = relayId;
@@ -70,6 +107,13 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         this.Address6B = address6b;
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="NetAddress"/> struct. It has the specified values and no relay id.
+    /// </summary>
+    /// <param name="address4">The IPv4 address, or zero.</param>
+    /// <param name="address6a">The first half of the IPv6 address, or zero.</param>
+    /// <param name="address6b">The second half of the IPv6 address, or zero.</param>
+    /// <param name="port">The UDP port.</param>
     public NetAddress(uint address4, ulong address6a, ulong address6b, ushort port)
     {
         this.Port = port;
@@ -78,6 +122,11 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         this.Address6B = address6b;
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="NetAddress"/> struct. It is a copy with another port.
+    /// </summary>
+    /// <param name="original">The address to copy.</param>
+    /// <param name="port">The UDP port.</param>
     public NetAddress(NetAddress original, ushort port)
     {
         this.RelayId = original.RelayId;
@@ -87,6 +136,11 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         this.Address6B = original.Address6B;
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="NetAddress"/> struct. It is a copy with another relay id.
+    /// </summary>
+    /// <param name="relayId">The relay id.</param>
+    /// <param name="original">The address to copy.</param>
     public NetAddress(RelayId relayId, NetAddress original)
     {
         this.RelayId = relayId;
@@ -96,6 +150,10 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         this.Address6B = original.Address6B;
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="NetAddress"/> struct. It is created from an endpoint.
+    /// </summary>
+    /// <param name="endpoint">The endpoint. An IPv4-mapped IPv6 address becomes an IPv4 address.</param>
     public NetAddress(NetEndpoint endpoint)
     {
         if (endpoint.EndPoint is not null)
@@ -123,6 +181,11 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         }
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="NetAddress"/> struct. It has one IP address.
+    /// </summary>
+    /// <param name="ipAddress">The IPv4 or IPv6 address, for example <see cref="IPAddress.Loopback"/>.</param>
+    /// <param name="port">The UDP port.</param>
     public NetAddress(IPAddress ipAddress, ushort port)
     {
         Span<byte> span = stackalloc byte[16];
@@ -146,6 +209,12 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         }
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="NetAddress"/> struct. It has an address for each family.
+    /// </summary>
+    /// <param name="addressIpv4">The IPv4 address, or <see langword="null"/>.</param>
+    /// <param name="addressIpv6">The IPv6 address, or <see langword="null"/>.</param>
+    /// <param name="port">The UDP port.</param>
     public NetAddress(IPAddress? addressIpv4, IPAddress? addressIpv6, ushort port)
     {
         if (addressIpv4 is not null && addressIpv4.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
@@ -177,12 +246,29 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         }
     }
 
+    /// <summary>
+    /// Gets the maximum length of the text form.
+    /// </summary>
     public static int MaxStringLength
         => (5 + 1) + (15 + 1 + 5) + (2 + 45 + 1 + 5); // RelayId:12345& IPv4:12345, [IPv6]:12345
 
+    /// <summary>
+    /// Parses the text form of an address.
+    /// </summary>
+    /// <param name="source">The text, for example <c>192.0.2.1:1981</c>, <c>[2001:db8::1]:1981</c>, or <c>192.0.2.1:1981[2001:db8::1]:1981</c>. A relay id is written as the prefix <c>123&amp;</c>. Host names are not supported.</param>
+    /// <param name="instance">The address.</param>
+    /// <returns><see langword="true"/> if the text is valid.</returns>
     public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out NetAddress instance)
         => TryParse(source, out instance, out _);
 
+    /// <summary>
+    /// Parses the text form of an address.
+    /// </summary>
+    /// <param name="source">The text, for example <c>192.0.2.1:1981</c>, <c>[2001:db8::1]:1981</c>, or <c>192.0.2.1:1981[2001:db8::1]:1981</c>. A relay id is written as the prefix <c>123&amp;</c>. Host names are not supported.</param>
+    /// <param name="instance">The address.</param>
+    /// <param name="charsRead">The number of characters that were read.</param>
+    /// <param name="conversionOptions">Not used.</param>
+    /// <returns><see langword="true"/> if the text is valid.</returns>
     public static bool TryParse(ReadOnlySpan<char> source, [MaybeNullWhen(false)] out NetAddress instance, out int charsRead, IConversionOptions? conversionOptions = default)
     {// 1.2.3.4:55, []:55, 1.2.3.4:55[]:55
         ushort port = 0;
@@ -236,6 +322,13 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         return true;
     }
 
+    /// <summary>
+    /// Parses a public address given by a user, and logs an error on failure.
+    /// </summary>
+    /// <param name="logger">The logger, or <see langword="null"/>.</param>
+    /// <param name="source">The text, or <c>alternative</c> for <see cref="Alternative.NetAddress"/>.</param>
+    /// <param name="address">The address.</param>
+    /// <returns><see langword="true"/> if the text is valid and <see cref="Validate()"/> accepts the address.</returns>
     public static bool TryParse(ILogger? logger, string source, [MaybeNullWhen(false)] out NetAddress address)
     {
         address = default;
@@ -264,14 +357,30 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         }
     }
 
+    /// <summary>
+    /// Gets a value indicating whether an IPv4 address and a port are set.
+    /// </summary>
     public bool IsValidIpv4 => this.Port != 0 && this.Address4 != 0;
 
+    /// <summary>
+    /// Gets a value indicating whether an IPv6 address and a port are set.
+    /// </summary>
     public bool IsValidIpv6 => this.Port != 0 && (this.Address6A != 0 || this.Address6B != 0);
 
+    /// <summary>
+    /// Gets a value indicating whether both addresses and a port are set.
+    /// </summary>
     public bool IsValidIpv4AndIpv6 => this.Port != 0 && this.Address4 != 0 && (this.Address6A != 0 || this.Address6B != 0);
 
+    /// <summary>
+    /// Gets a value indicating whether an address and a port are set. It does not tell whether the address is public; see <see cref="Validate()"/>.
+    /// </summary>
     public bool IsValid => this.Port != 0 && (this.Address4 != 0 || this.Address6A != 0 || this.Address6B != 0);
 
+    /// <summary>
+    /// Gets the exact length of the text form.
+    /// </summary>
+    /// <returns>The number of characters.</returns>
     public int GetStringLength()
     {
         if (!this.IsValid)
@@ -313,6 +422,13 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         return length;
     }
 
+    /// <summary>
+    /// Writes the text form of the address.
+    /// </summary>
+    /// <param name="destination">The destination.</param>
+    /// <param name="charsWritten">The number of characters written.</param>
+    /// <param name="conversionOptions">Not used.</param>
+    /// <returns><see langword="false"/> if the destination is too short. An address that is not valid is written as an empty text.</returns>
     public bool TryFormat(Span<char> destination, out int charsWritten, IConversionOptions? conversionOptions = default)
     {// 15 + 1 + 5, 45 + 1 + 5 + 2
         charsWritten = 0;
@@ -333,6 +449,7 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
 
             if (span.Length == 0)
             {
+                charsWritten = 0;
                 return false;
             }
 
@@ -350,6 +467,7 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
                 {
                     if (span.IsEmpty)
                     {
+                        charsWritten = 0;
                         return false;
                     }
 
@@ -367,6 +485,7 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
 
             if (span.Length == 0)
             {
+                charsWritten = 0;
                 return false;
             }
 
@@ -405,6 +524,7 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
 
             if (span.Length < 2)
             {
+                charsWritten = 0;
                 return false;
             }
 
@@ -424,6 +544,11 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         return true;
     }
 
+    /// <summary>
+    /// Determines whether the ports and at least one of the IP addresses are equal. The relay ids are ignored.
+    /// </summary>
+    /// <param name="other">The address to compare.</param>
+    /// <returns><see langword="true"/> if both addresses can refer to the same node.</returns>
     public bool EqualsIpv4OrIpv6(NetAddress other)
     {
         if (this.Port != other.Port)
@@ -445,6 +570,11 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         return false;
     }
 
+    /// <summary>
+    /// Determines whether an endpoint has the same port and the address of its family. The relay id is ignored.
+    /// </summary>
+    /// <param name="endpoint">The endpoint to compare.</param>
+    /// <returns><see langword="true"/> if the endpoint matches.</returns>
     public bool Equals(IPEndPoint? endpoint)
     {
         if (endpoint is null)
@@ -473,6 +603,10 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         return false;
     }
 
+    /// <summary>
+    /// Determines whether one of the IP addresses is a loopback, private, shared, or link-local address.
+    /// </summary>
+    /// <returns><see langword="true"/> if the node is on this computer or in a local network.</returns>
     public bool IsPrivateOrLocalLoopbackAddress()
     {
         return (this.IsValidIpv4 && IsPrivateOrLocalLoopbackAddressIPv4(this.Address4)) ||
@@ -509,6 +643,11 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         }
     }*/
 
+    /// <summary>
+    /// Creates the IPv4 endpoint.
+    /// </summary>
+    /// <param name="endPoint">The endpoint.</param>
+    /// <returns><see langword="false"/> if there is no IPv4 address.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryCreateIpv4(ref NetEndpoint endPoint)
     {
@@ -521,6 +660,11 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         return true;
     }
 
+    /// <summary>
+    /// Creates the IPv6 endpoint.
+    /// </summary>
+    /// <param name="endPoint">The endpoint.</param>
+    /// <returns><see langword="false"/> if there is no IPv6 address.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryCreateIpv6(ref NetEndpoint endPoint)
     {
@@ -558,6 +702,10 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         }
     }*/
 
+    /// <summary>
+    /// Determines whether all IP addresses are public unicast addresses. Loopback and private addresses are usable for connections but are not accepted here.
+    /// </summary>
+    /// <returns><see langword="true"/> if the address can be shared with other nodes on the internet.</returns>
     public bool Validate()
     {
         var ipv4 = this.IsValidIpv4;
@@ -597,6 +745,10 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         return true;
     }
 
+    /// <summary>
+    /// Gets the text form, which <see cref="TryParse(ReadOnlySpan{char}, out NetAddress)"/> can read.
+    /// </summary>
+    /// <returns>The text form, or an empty text if the address is not valid.</returns>
     public override string ToString()
     {
         Span<char> span = stackalloc char[MaxStringLength];
@@ -836,8 +988,8 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         Span<byte> address = stackalloc byte[4];
         BitConverter.TryWriteBytes(address, address4);
 
-        if (address[0] == 0 || address[0] == 10 || address[0] == 127)
-        {// Current network, Private network, loopback addresses.
+        if (address[0] == 0 || address[0] == 10 || address[0] == 127 || address[0] >= 224)
+        {// Current network, Private network, loopback, multicast, reserved, and broadcast addresses.
             return false;
         }
         else if (address[0] == 100)
@@ -878,10 +1030,15 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         }
         else if (address[0] == 198)
         {
-            if (address[1] == 18 || address[1] == 19)
-            {
+            if (address[1] == 18 || address[1] == 19 ||
+                (address[1] == 51 && address[2] == 100))
+            {// Benchmarking, documentation
                 return false;
             }
+        }
+        else if (address[0] == 203 && address[1] == 0 && address[2] == 113)
+        {// Documentation
+            return false;
         }
 
         return true;
@@ -901,8 +1058,8 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
 
         var b0 = (byte)address6A;
         var b1 = (byte)(address6A >> 8);
-        if (b0 == 0xFC || b0 == 0xFD)
-        {// Unique local address
+        if (b0 == 0xFC || b0 == 0xFD || b0 == 0xFF)
+        {// Unique local address, multicast address
             return false;
         }
         else if (b0 == 0xFE)

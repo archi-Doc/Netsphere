@@ -309,7 +309,7 @@ public class ConcurrencyRegressionTest
                 previous = connection.TaichiTimeout;
             }
 
-            Assert.Equal(int.MaxValue, previous);
+            Assert.Equal(Math.Max(connection.RetransmissionTimeout, 1_000_000), previous); // The interval stops growing at one second.
         }
         finally
         {

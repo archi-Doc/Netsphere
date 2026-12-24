@@ -10,8 +10,12 @@ namespace Netsphere.Responder;
 /// </summary>
 public class TestBlockResponder : SyncResponder<TestBlock, TestBlock>
 {
+    /// <summary>
+    /// A shared instance.
+    /// </summary>
     public static readonly INetResponder Instance = new TestBlockResponder();
 
+    /// <inheritdoc/>
     public override NetResultAndValue<TestBlock> RespondSync(TestBlock value)
         => new(NetResult.Success, value);
 }

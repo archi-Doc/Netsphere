@@ -7,7 +7,18 @@ namespace Netsphere.Crypto;
 /// </summary>
 public enum KeyOrientation
 {
+    /// <summary>
+    /// The purpose is not specified. The text form of the key has no public key.
+    /// </summary>
     NotSpecified,
+
+    /// <summary>
+    /// The key is used for encryption, such as a node key.
+    /// </summary>
     Encryption,
+
+    /// <summary>
+    /// The key is used for signatures, such as the key of a user.
+    /// </summary>
     Signature,
 }

@@ -6,18 +6,23 @@ using Netsphere.Packet;
 namespace Netsphere;
 
 /// <summary>
-/// Represents a server-side connection and its service context.
+/// Represents the server side of a connection, which was opened by a client.
 /// </summary>
-/// <remarks>The local server context of a bidirectional client connection starts with no services enabled.</remarks>
+/// <remarks>Get it from <see cref="TransmissionContext.ServerConnection"/> while a request is handled. <see cref="GetContext()"/> controls its services and holds the authentication token of the client.</remarks>
 [ValueLinkObject(Isolation = IsolationLevel.Serializable, Restricted = true)]
 public sealed partial class ServerConnection : Connection, IEquatable<ServerConnection>, IComparable<ServerConnection>
 {
     #region FieldAndProperty
 
+    /// <inheritdoc/>
     public override bool IsClient => false;
 
+    /// <inheritdoc/>
     public override bool IsServer => true;
 
+    /// <summary>
+    /// Gets the client side of this connection, or <see langword="null"/> until <see cref="PrepareBidirectionalConnection"/> is called.
+    /// </summary>
     public ClientConnection? BidirectionalConnection
     {
         get => Volatile.Read(ref this.bidirectionalConnection);
@@ -47,16 +52,37 @@ public sealed partial class ServerConnection : Connection, IEquatable<ServerConn
         this.context = this.NetBase.NewServerConnectionContext(this);
     }
 
+    /// <summary>
+    /// Gets the context of this connection, which holds its services and its authentication token.
+    /// </summary>
+    /// <returns>The context created by <see cref="NetUnit.NewServerConnectionContext"/>.</returns>
     public ServerConnectionContext GetContext()
         => this.context;
 
+    /// <summary>
+    /// Gets the context of this connection as an application-defined type.
+    /// </summary>
+    /// <typeparam name="TContext">The type created by <see cref="NetUnit.NewServerConnectionContext"/>.</typeparam>
+    /// <returns>The context.</returns>
+    /// <exception cref="InvalidCastException">The context has another type.</exception>
     public TContext GetContext<TContext>()
         where TContext : ServerConnectionContext
         => (TContext)this.context;
 
+    /// <summary>
+    /// Gets the client side of this connection, which calls services of the connected client.
+    /// </summary>
+    /// <returns>The client connection. Repeated calls return the same instance while the connection is open. Disposing it closes this connection as well.</returns>
+    /// <remarks>The client must have called <see cref="ClientConnection.PrepareBidirectionalConnection"/> and enabled the services. See also <see cref="INetServiceWithConnectBidirectionally"/>.</remarks>
+    /// <exception cref="ObjectDisposedException">The connection is closed.</exception>
     public ClientConnection PrepareBidirectionalConnection()
         => this.ConnectionTerminal.PrepareBidirectionalConnection(this);
 
+    /// <summary>
+    /// Determines whether both instances have the same connection id.
+    /// </summary>
+    /// <param name="other">The connection to compare.</param>
+    /// <returns><see langword="true"/> if the ids are equal.</returns>
     public bool Equals(ServerConnection? other)
     {
         if (other is null)
@@ -67,9 +93,15 @@ public sealed partial class ServerConnection : Connection, IEquatable<ServerConn
         return this.ConnectionId == other.ConnectionId;
     }
 
+    /// <inheritdoc/>
     public override int GetHashCode()
         => (int)this.ConnectionId;
 
+    /// <summary>
+    /// Compares the connection ids.
+    /// </summary>
+    /// <param name="other">The connection to compare.</param>
+    /// <returns>A negative value, zero, or a positive value.</returns>
     public int CompareTo(ServerConnection? other)
     {
         if (other is null)
@@ -91,6 +123,9 @@ public sealed partial class ServerConnection : Connection, IEquatable<ServerConn
         }
     }
 
+    /// <summary>
+    /// Closes the connection and notifies the client; an alias for <see cref="Connection.Dispose"/>.
+    /// </summary>
     public void Close()
         => this.Dispose();
 

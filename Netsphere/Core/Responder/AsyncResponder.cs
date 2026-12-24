@@ -3,17 +3,27 @@
 namespace Netsphere.Core;
 
 /// <summary>
-/// Runs a block request handler on the thread pool and sends its response.
+/// Handles block requests on the thread pool. Derive from this class if handling a request takes time.
 /// </summary>
-/// <typeparam name="TSend">The request type.</typeparam>
-/// <typeparam name="TReceive">The response type.</typeparam>
+/// <typeparam name="TSend">The type of the request. It must be serializable by Tinyhand.</typeparam>
+/// <typeparam name="TReceive">The type of the response. It must be serializable by Tinyhand.</typeparam>
+/// <remarks>Register it with <c>netUnit.Responders.Register(responder)</c>. The client calls <see cref="ClientConnection.SendAndReceive{TSend, TReceive}(TSend, ulong, CancellationToken)"/> with the same types.</remarks>
 public abstract class AsyncResponder<TSend, TReceive> : INetResponder
 {
+    /// <summary>
+    /// Gets the id of the handled requests, which is derived from the two types.
+    /// </summary>
     public ulong DataId
         => NetHelper.GetDataId<TSend, TReceive>();
 
+    /// <summary>
+    /// Handles a request. It runs on the thread pool and may block. Exceptions are reported to the client as <see cref="NetResult.UnknownError"/>.
+    /// </summary>
+    /// <param name="value">The request.</param>
+    /// <returns>The response. If the result is a failure or the value is <see langword="null"/>, the client receives only the result.</returns>
     public virtual NetResultAndValue<TReceive> RespondAsync(TSend value) => default;
 
+    /// <inheritdoc/>
     public void Respond(TransmissionContext transmissionContext)
     {
         if (!TinyhandSerializer.TryDeserialize<TSend>(transmissionContext.RentMemory.Memory.Span, out var t))
@@ -56,5 +66,8 @@ public abstract class AsyncResponder<TSend, TReceive> : INetResponder
         });
     }
 
+    /// <summary>
+    /// Gets the connection of the current request.
+    /// </summary>
     protected ServerConnection ServerConnection => TransmissionContext.Current.ServerConnection;
 }
