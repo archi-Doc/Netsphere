@@ -16,7 +16,14 @@ namespace Netsphere;
 /// Creates, tracks, and closes client and server connections.
 /// </summary>
 public class ConnectionTerminal
-{// ConnectionStateCode: Open -> Closed -> Disposed
+{
+    // ConnectionStateCode: Open -> Closed -> Disposed
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ConnectionTerminal"/> class. <see cref="NetTerminal"/> creates it.
+    /// </summary>
+    /// <param name="serviceProvider">The provider that creates service objects.</param>
+    /// <param name="netTerminal">The owner.</param>
     public ConnectionTerminal(IServiceProvider serviceProvider, NetTerminal netTerminal)
     {
         this.ServiceProvider = serviceProvider;
@@ -32,6 +39,9 @@ public class ConnectionTerminal
 
     #region FieldAndProperty
 
+    /// <summary>
+    /// Gets the options and keys of this node.
+    /// </summary>
     public NetBase NetBase { get; }
 
     internal IServiceProvider ServiceProvider { get; }
@@ -69,6 +79,9 @@ public class ConnectionTerminal
 
     #endregion
 
+    /// <summary>
+    /// Closes idle connections and releases closed connections and expired transmissions. The network unit calls this method every second.
+    /// </summary>
     public void Clean()
     {
         var systemCurrentMics = Mics.GetSystem();
@@ -108,6 +121,7 @@ public class ConnectionTerminal
                     clientConnection.Logger.GetWriter(LogLevel.Debug)?.Write($"{clientConnection.ConnectionIdText} Close (unused)");
                     clientConnection.SendCloseFrame();
                     clientConnection.ChangeStateInternal(Connection.State.Closed);
+                    clientConnection.CloseTransmissions();
                 }
                 else if (action == CleanAction.Dispose)
                 {// Closed -> Dispose
@@ -154,6 +168,7 @@ public class ConnectionTerminal
                     serverConnection.Logger.GetWriter(LogLevel.Debug)?.Write($"{serverConnection.ConnectionIdText} Close (unused)");
                     serverConnection.SendCloseFrame();
                     serverConnection.ChangeStateInternal(Connection.State.Closed);
+                    serverConnection.CloseTransmissions();
                 }
                 else if (action == CleanAction.Dispose)
                 {// Closed -> Dispose
@@ -166,6 +181,14 @@ public class ConnectionTerminal
         }
     }
 
+    /// <summary>
+    /// Creates a connection for adding a relay to a circuit. Use <see cref="NetTerminal.ConnectForRelay(NetNode, bool, int, EndpointResolution)"/>.
+    /// </summary>
+    /// <param name="node">The relay node.</param>
+    /// <param name="incomingRelay"><see langword="true"/> for the incoming circuit, or <see langword="false"/> for the outgoing circuit.</param>
+    /// <param name="targetNumberOfRelays">The current number of relays in the circuit.</param>
+    /// <param name="endpointResolution">How to select between IPv4 and IPv6.</param>
+    /// <returns>The connection, or <see langword="null"/> if it could not be established.</returns>
     public async Task<ClientConnection?> ConnectForRelay(NetNode node, bool incomingRelay, int targetNumberOfRelays, EndpointResolution endpointResolution)
     {
         if (!this.NetTerminal.IsActive)
@@ -228,6 +251,14 @@ public class ConnectionTerminal
         return newConnection;
     }
 
+    /// <summary>
+    /// Connects to a node. Use <see cref="NetTerminal.Connect(NetNode, Connection.ConnectMode, int, EndpointResolution)"/>.
+    /// </summary>
+    /// <param name="node">The address and public key of the node.</param>
+    /// <param name="mode">Whether to reuse a connection.</param>
+    /// <param name="minimumNumberOfRelays">The minimum number of relays between this node and the destination.</param>
+    /// <param name="endpointResolution">How to select between IPv4 and IPv6.</param>
+    /// <returns>The connection, or <see langword="null"/> if it could not be established.</returns>
     public async Task<ClientConnection?> Connect(NetNode node, Connection.ConnectMode mode = Connection.ConnectMode.ReuseIfAvailable, int minimumNumberOfRelays = 0, EndpointResolution endpointResolution = EndpointResolution.PreferIpv6)
     {
         if (!this.NetTerminal.IsActive)
@@ -871,7 +902,13 @@ public class ConnectionTerminal
     {
         if (connection.IsOpen)
         {
-            if (connection.LastEventMics + connection.Agreement.MinimumConnectionRetentionMics < systemCurrentMics)
+            var retentionMics = connection.Agreement.MinimumConnectionRetentionMics;
+            if (connection.MayHaveRequestInProgress)
+            {// No packet is exchanged while a request handler runs. Closing the connection would fail the request before its own timeout.
+                retentionMics = Math.Max(retentionMics, connection.MaxIdleTransmissionMics);
+            }
+
+            if (connection.LastEventMics + retentionMics < systemCurrentMics)
             {
                 return CleanAction.Close;
             }

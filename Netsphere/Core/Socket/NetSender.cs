@@ -1,5 +1,6 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 
 namespace Netsphere.Core;
@@ -36,12 +37,15 @@ internal class NetSender
         {
             var core = (SendCore)parameter!;
             using var microSleep = new MicroSleep();
+            var nextMics = Mics.GetSystem();
             while (core.CanContinue)
             {
-                var prev = Mics.GetSystem();
                 core.sender.Process();
 
-                var mics = NetConstants.SendIntervalMicroseconds - (Mics.GetSystem() - prev);
+                // Rounds follow a fixed schedule, so that the delay of the timer does not add up. A late thread catches up by one round at most.
+                var currentMics = Mics.GetSystem();
+                nextMics = Math.Max(nextMics + NetConstants.SendIntervalMicroseconds, currentMics - NetConstants.SendIntervalMicroseconds);
+                var mics = nextMics - currentMics;
                 if (mics > 0)
                 {
                     // core.socket.Logger?.GetWriter()?.Write($"Nanosleep: {nano}");
@@ -79,7 +83,7 @@ internal class NetSender
         }
 
         this.SendCount++;
-        if (endPoint.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        if (endPoint.AddressFamily == AddressFamily.InterNetwork)
         {
             this.itemsIpv4.Enqueue(new(endPoint, toBeMoved));
             /*if (this.netTerminal.netSocketIpv4.UnsafeUdpClient is { } client)
@@ -144,11 +148,11 @@ internal class NetSender
                 else
                 {
                     this.logger.GetWriter(LogLevel.Warning)?.Write($"Retry creating a UDP socket with port number {port}.");
-                    await Task.Delay(RetryIntervalInMilliseconds);
+                    await Task.Delay(RetryIntervalInMilliseconds).ConfigureAwait(false);
                 }
             }
 
-            if (!System.Net.Sockets.Socket.OSSupportsIPv6)
+            if (!Socket.OSSupportsIPv6)
             {// IPv6 sockets cannot be created on this host; queued IPv6 packets are discarded by Send().
                 this.logger.GetWriter(LogLevel.Warning)?.Write("IPv6 is not supported on this host. Only the IPv4 socket is created.");
             }
@@ -178,7 +182,7 @@ internal class NetSender
                     else
                     {
                         this.logger.GetWriter(LogLevel.Warning)?.Write($"Retry creating a UDP socket with port number {port}.");
-                        await Task.Delay(RetryIntervalInMilliseconds);
+                        await Task.Delay(RetryIntervalInMilliseconds).ConfigureAwait(false);
                     }
                 }
             }
@@ -248,6 +252,7 @@ internal class NetSender
     private long previousUpdateMics;
     private Queue<Item> itemsIpv4 = new();
     private Queue<Item> itemsIpv6 = new();
+    private SocketAddressCache socketAddressCache = new();
     private double deliveryFailureRatio = 0;
 
     #endregion
@@ -342,74 +347,45 @@ internal class NetSender
 
     private void Send()
     {
-        if (this.netSocketIpv4.UnsafeUdpClient is { } ipv4)
+        this.Send(this.netSocketIpv4, this.itemsIpv4);
+        this.Send(this.netSocketIpv6, this.itemsIpv6);
+    }
+
+    private void Send(NetSocket netSocket, Queue<Item> items)
+    {
+        if (netSocket.UnsafeUdpClient is not { } udp)
         {
-            while (this.itemsIpv4.TryDequeue(out var item))
-            {
+            ReturnQueuedMemory(items);
+            return;
+        }
+
+        while (items.TryDequeue(out var item))
+        {
 #if DEBUG
-                if (this.deliveryFailureRatio != 0 && RandomVault.Xoshiro.NextDouble() < this.deliveryFailureRatio)
-                {
-                    item.MemoryOwner.Return();
-                    continue;
-                }
+            if (this.deliveryFailureRatio != 0 && RandomVault.Xoshiro.NextDouble() < this.deliveryFailureRatio)
+            {
+                item.MemoryOwner.Return();
+                continue;
+            }
 #endif
 
-                if (NetConstants.LogLowLevelNet)
-                {
-                    // this.logger.GetWriter(LogLevel.Debug)?.Write($"Send actual4 {item.EndPoint.ToString()} {item.MemoryOwner.Span.Length}");
-                }
-
-                try
-                {
-                    ipv4.Client.SendTo(item.MemoryOwner.Span, item.EndPoint);
-                }
-                catch
-                {
-                }
-                finally
-                {
-                    item.MemoryOwner.Return();
-                }
-            }
-        }
-        else
-        {
-            ReturnQueuedMemory(this.itemsIpv4);
-        }
-
-        if (this.netSocketIpv6.UnsafeUdpClient is { } ipv6)
-        {
-            while (this.itemsIpv6.TryDequeue(out var item))
+            if (NetConstants.LogLowLevelNet)
             {
-#if DEBUG
-                if (this.deliveryFailureRatio != 0 && RandomVault.Xoshiro.NextDouble() < this.deliveryFailureRatio)
-                {
-                    item.MemoryOwner.Return();
-                    continue;
-                }
-#endif
-
-                if (NetConstants.LogLowLevelNet)
-                {
-                    // this.logger.GetWriter(LogLevel.Debug)?.Write($"Send actual6 {item.EndPoint.ToString()} {item.MemoryOwner.Span.Length}");
-                }
-
-                try
-                {
-                    ipv6.Client.SendTo(item.MemoryOwner.Span, item.EndPoint);
-                }
-                catch
-                {
-                }
-                finally
-                {
-                    item.MemoryOwner.Return();
-                }
+                // this.logger.GetWriter(LogLevel.Debug)?.Write($"Send actual4 {item.EndPoint.ToString()} {item.MemoryOwner.Span.Length}");
+                // this.logger.GetWriter(LogLevel.Debug)?.Write($"Send actual6 {item.EndPoint.ToString()} {item.MemoryOwner.Span.Length}");
             }
-        }
-        else
-        {
-            ReturnQueuedMemory(this.itemsIpv6);
+
+            try
+            {
+                udp.Client.SendTo(item.MemoryOwner.Span, SocketFlags.None, this.socketAddressCache.GetSocketAddress(item.EndPoint));
+            }
+            catch
+            {
+            }
+            finally
+            {
+                item.MemoryOwner.Return();
+            }
         }
     }
 }

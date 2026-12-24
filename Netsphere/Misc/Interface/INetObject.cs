@@ -3,8 +3,9 @@
 namespace Netsphere;
 
 /// <summary>
-/// Provides a cleanup callback for a network service implementation.
+/// Notifies a class marked with <see cref="NetObjectAttribute"/> that its connection has ended.
 /// </summary>
+/// <remarks>Prefer this interface to <see cref="IDisposable"/>: the service provider keeps disposable service objects until the application ends.</remarks>
 public interface INetObject
 {
     /// <summary>

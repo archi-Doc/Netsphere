@@ -1,19 +1,16 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System;
-using System.Net;
-using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using Netsphere.Core;
 using Netsphere.Relay;
-using Netsphere.Stats;
 using Tinyhand.IO;
 
 namespace Netsphere.Packet;
 
 /// <summary>
-/// Sends and receives datagram packets, including request retries and response matching.
+/// Exchanges single datagrams with other nodes without a connection, for example to ping a node.
 /// </summary>
+/// <remarks>The datagrams are not encrypted. Use a <see cref="ClientConnection"/> for application data.</remarks>
 public sealed partial class PacketTerminal
 {
     [ValueLinkObject(Isolation = IsolationLevel.Serializable)]
@@ -75,6 +72,12 @@ public sealed partial class PacketTerminal
         }
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="PacketTerminal"/> class. <see cref="NetTerminal"/> creates it.
+    /// </summary>
+    /// <param name="netBase">The options and keys of this node.</param>
+    /// <param name="netTerminal">The owner.</param>
+    /// <param name="logger">The logger.</param>
     public PacketTerminal(NetBase netBase, NetTerminal netTerminal, ILogger<PacketTerminal> logger)
     {
         this.netBase = netBase;
@@ -85,8 +88,14 @@ public sealed partial class PacketTerminal
         this.MaxResendCount = 2;
     }
 
+    /// <summary>
+    /// Gets or sets the time in microseconds after which a packet without a response is sent again.
+    /// </summary>
     public long RetransmissionTimeoutMics { get; set; }
 
+    /// <summary>
+    /// Gets or sets how many times a packet without a response is sent again.
+    /// </summary>
     public int MaxResendCount { get; set; }
 
     private readonly NetBase netBase;
@@ -95,6 +104,14 @@ public sealed partial class PacketTerminal
     private readonly Item.GoshujinClass items = new();
     private bool stopped;
 
+    /// <summary>
+    /// Creates a datagram from a packet, for example in the function set by <see cref="NetBase.SetRespondPacketFunc"/>.
+    /// </summary>
+    /// <typeparam name="TPacket">The type of the packet.</typeparam>
+    /// <param name="packetId">The packet id. A response has the id of its request.</param>
+    /// <param name="packet">The packet.</param>
+    /// <param name="rentMemory">The datagram, which the receiver of this value must return.</param>
+    /// <exception cref="InvalidOperationException">The packet does not fit into a datagram.</exception>
     public static void CreatePacket<TPacket>(ulong packetId, TPacket packet, out BytePool.RentedMemory rentMemory)
         where TPacket : IPacket, ITinyhandSerializable<TPacket>
     {

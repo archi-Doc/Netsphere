@@ -46,6 +46,11 @@ public class ServiceMethod
         ConnectBidirectionally,
     }
 
+    private static readonly SymbolDisplayFormat TypeNameFormat = SymbolDisplayFormat.FullyQualifiedFormat.WithMiscellaneousOptions(
+        SymbolDisplayMiscellaneousOptions.UseSpecialTypes |
+        SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier |
+        SymbolDisplayMiscellaneousOptions.EscapeKeywordIdentifiers);
+
     public static ServiceMethod? Create(NetsphereObject serviceInterface, NetsphereObject method)
     {
         var returnObject = method.Method_ReturnObject;
@@ -119,6 +124,11 @@ public class ServiceMethod
                     serviceMethod.ReturnKind == PayloadKind.SendStreamAndReceive)
                 {
                     serviceMethod.ResultTypeArgumentName = rt.Generics_Arguments[0].FullName;
+                    if (methodSymbol?.ReturnType is INamedTypeSymbol { TypeArguments.Length: 1 } task &&
+                        task.TypeArguments[0] is INamedTypeSymbol { TypeArguments.Length: 1 } declaredType)
+                    {// NetsphereObject does not distinguish string from string?, so use the declared type.
+                        serviceMethod.ResultTypeArgumentName = declaredType.TypeArguments[0].ToDisplayString(TypeNameFormat);
+                    }
                 }
             }
         }
@@ -253,11 +263,7 @@ public class ServiceMethod
     {
         if (this.method.TryGetMethodSymbol()?.ReturnType is INamedTypeSymbol { TypeArguments.Length: 1 } task)
         {
-            var format = SymbolDisplayFormat.FullyQualifiedFormat.WithMiscellaneousOptions(
-                SymbolDisplayMiscellaneousOptions.UseSpecialTypes |
-                SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier |
-                SymbolDisplayMiscellaneousOptions.EscapeKeywordIdentifiers);
-            return task.TypeArguments[0].ToDisplayString(format);
+            return task.TypeArguments[0].ToDisplayString(TypeNameFormat);
         }
 
         return this.TaskResultObject?.FullNameWithNullable ?? string.Empty;
@@ -281,10 +287,6 @@ public class ServiceMethod
             return string.Empty;
         }
 
-        var format = SymbolDisplayFormat.FullyQualifiedFormat.WithMiscellaneousOptions(
-            SymbolDisplayMiscellaneousOptions.UseSpecialTypes |
-            SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier |
-            SymbolDisplayMiscellaneousOptions.EscapeKeywordIdentifiers);
         var sb = new StringBuilder();
         for (var i = 0; i < this.method.Method_Parameters.Length; i++)
         {
@@ -298,7 +300,7 @@ public class ServiceMethod
                 sb.Append(VisceralHelper.RefKindToStringWithSpace(methodSymbol.Parameters[i].RefKind));
             }
 
-            sb.Append(methodSymbol.Parameters[i].Type.ToDisplayString(format));
+            sb.Append(methodSymbol.Parameters[i].Type.ToDisplayString(TypeNameFormat));
             sb.Append(" ");
             sb.Append(NetsphereBody.ArgumentPrefix);
             sb.Append(i + 1);

@@ -1,9 +1,6 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Diagnostics.CodeAnalysis;
-using System.Net;
-using System.Runtime.CompilerServices;
-using Netsphere;
 using Netsphere.Crypto;
 using Netsphere.Relay;
 
@@ -15,11 +12,20 @@ namespace Netsphere.Stats;
 [TinyhandObject(UseServiceProvider = true, LockMemberName = "lockObject")]
 public sealed partial class NetStats
 {
+    /// <summary>
+    /// The recommended name of the file in which the application stores this object with Tinyhand.
+    /// </summary>
     public const string Filename = "NetStat.tinyhand";
 
     private const int EndpointTrustCapacity = 32;
     private const int EndpointTrustMinimum = 4;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="NetStats"/> class. The service provider creates it.
+    /// </summary>
+    /// <param name="logger">The logger.</param>
+    /// <param name="netBase">The options and keys of this node.</param>
+    /// <param name="nodeControl">The lists of known nodes.</param>
     public NetStats(ILogger<NetStats> logger, NetBase netBase, NodeControl nodeControl)
     {
         this.logger = logger;
@@ -32,6 +38,9 @@ public sealed partial class NetStats
     // [Key(0)]
     // public long LastMics { get; private set; }
 
+    /// <summary>
+    /// Gets the lists of known nodes.
+    /// </summary>
     [Key(1)]
     public NodeControl NodeControl { get; private set; }
 
@@ -44,35 +53,68 @@ public sealed partial class NetStats
     [Key(4)]
     private int lastOutboundPort;
 
+    /// <summary>
+    /// Gets the UDP port at the time when this object was stored.
+    /// </summary>
     [Key(5)]
     public int LastPort { get; private set; }
 
+    /// <summary>
+    /// Gets a value indicating whether IPv6 is used. It is updated by <see cref="Update(RelayCircuit)"/>.
+    /// </summary>
     [IgnoreMember]
     public bool IsIpv6Supported { get; private set; } = true;
 
+    /// <summary>
+    /// Gets the public address and key of this node, or <see langword="null"/> if the address is unknown. It is updated by <see cref="Update(RelayCircuit)"/>.
+    /// </summary>
     [IgnoreMember]
     public NetNode? OwnNetNode { get; private set; }
 
+    /// <summary>
+    /// Gets the reachability of this node. It is updated by <see cref="Update(RelayCircuit)"/>.
+    /// </summary>
     [IgnoreMember]
     public NodeType OwnNodeType { get; private set; }
 
+    /// <summary>
+    /// Gets the node that other nodes should connect to, or <see langword="null"/> if this node cannot be reached. It is the address of the relay if there is an incoming circuit.
+    /// </summary>
     [IgnoreMember]
     public NetNode? PeerNetNode { get; private set; }
 
+    /// <summary>
+    /// Gets a value indicating whether other nodes can reach this node directly.
+    /// </summary>
     public bool IsOpenNode => this.OwnNodeType == NodeType.Direct;
 
+    /// <summary>
+    /// Gets a value indicating whether a direct connection from another node was confirmed. The library does not set it yet.
+    /// </summary>
     [IgnoreMember]
     public bool DirectConfirmed { get; private set; }
 
+    /// <summary>
+    /// Gets the IPv4 endpoints of this node reported by other nodes.
+    /// </summary>
     [IgnoreMember]
     public TrustSource<IPEndPoint?> Ipv4Endpoint { get; private set; } = new(EndpointTrustCapacity, EndpointTrustMinimum);
 
+    /// <summary>
+    /// Gets the IPv6 endpoints of this node reported by other nodes.
+    /// </summary>
     [IgnoreMember]
     public TrustSource<IPEndPoint?> Ipv6Endpoint { get; private set; } = new(EndpointTrustCapacity, EndpointTrustMinimum);
 
+    /// <summary>
+    /// Gets the UDP ports of this node seen by other nodes, which can differ from <see cref="NetOptions.Port"/> behind a NAT. The application adds them, for example from the port of <see cref="Netsphere.Packet.PingPacketResponse.SourceEndpoint"/>.
+    /// </summary>
     [IgnoreMember]
     public TrustSource<int> OutboundPort { get; private set; } = new(EndpointTrustCapacity, EndpointTrustMinimum);
 
+    /// <summary>
+    /// Gets the loopback endpoint of this node.
+    /// </summary>
     public IPEndPoint Ipv4Loopback => this.ipv4Loopback ??= new(IPAddress.Loopback, (ushort)this.netBase.NetOptions.Port);
 
     // public IPEndPoint Ipv6Loopback => this.ipv6Loopback ??= new(IPAddress.IPv6Loopback, (ushort)this.netBase.NetOptions.Port);
@@ -86,6 +128,13 @@ public sealed partial class NetStats
 
     #endregion
 
+    /// <summary>
+    /// Selects the IPv4 or IPv6 endpoint of an address. The address of this node is replaced with the loopback address.
+    /// </summary>
+    /// <param name="address">The address.</param>
+    /// <param name="endpointResolution">How to select between IPv4 and IPv6. IPv6 is preferred only while <see cref="IsIpv6Supported"/> is <see langword="true"/>.</param>
+    /// <param name="endPoint">The endpoint.</param>
+    /// <returns><see langword="true"/> if the address has a suitable endpoint.</returns>
     public bool TryCreateEndpoint(ref NetAddress address, EndpointResolution endpointResolution, out NetEndpoint endPoint)
     {
         if (NetConstants.RouteToOwnAddress &&
@@ -133,6 +182,10 @@ public sealed partial class NetStats
         }
     }
 
+    /// <summary>
+    /// Determines the reachability of this node from the ports reported by other nodes.
+    /// </summary>
+    /// <returns>The reachability.</returns>
     public NodeType GetOwnNodeType()
     {
         if (this.OutboundPort.TryGet(out var port, out _))
@@ -149,6 +202,10 @@ public sealed partial class NetStats
         return NodeType.Unknown;
     }
 
+    /// <summary>
+    /// Creates a node from the reported addresses, even if there are none.
+    /// </summary>
+    /// <returns>The node, which is not valid if the address is unknown.</returns>
     public NetNode GetOwnNetNode()
     {
         this.Ipv4Endpoint.TryGet(out var ipv4, out _);
@@ -157,6 +214,11 @@ public sealed partial class NetStats
         return new(address, this.netBase.NodePublicKey);
     }
 
+    /// <summary>
+    /// Gets the address of this node from the reports of other nodes.
+    /// </summary>
+    /// <param name="netNode">The node.</param>
+    /// <returns><see langword="true"/> if an address was reported.</returns>
     public bool TryGetOwnNetNode([MaybeNullWhen(false)] out NetNode netNode)
     {
         var validIpv4 = this.Ipv4Endpoint.TryGet(out var ipv4, out _);
@@ -171,6 +233,9 @@ public sealed partial class NetStats
         return false;
     }
 
+    /// <summary>
+    /// Removes all reports, for example after the network has changed.
+    /// </summary>
     public void Reset()
     {
         this.Ipv4Endpoint.Clear();
@@ -178,6 +243,10 @@ public sealed partial class NetStats
         this.OutboundPort.Clear();
     }
 
+    /// <summary>
+    /// Updates the properties of this node from the reports. The library calls it every second.
+    /// </summary>
+    /// <param name="incomingCircuit">The incoming circuit (<see cref="NetTerminal.IncomingCircuit"/>).</param>
     public void Update(RelayCircuit incomingCircuit)
     {
         this.IsIpv6Supported = this.Ipv6Endpoint.TryGet(out _, out _);
@@ -206,6 +275,11 @@ public sealed partial class NetStats
         }
     }
 
+    /// <summary>
+    /// Reports the endpoint of this node as seen by another node, or its absence.
+    /// </summary>
+    /// <param name="isIpv6"><see langword="true"/> if the query used IPv6.</param>
+    /// <param name="endpoint">The endpoint, for example <see cref="Netsphere.Packet.PingPacketResponse.SourceEndpoint"/>, or <see langword="null"/> if the query failed. Endpoints that are not public are ignored.</param>
     public void ReportEndpoint(bool isIpv6, IPEndPoint? endpoint)
     {
         if (endpoint is not null &&
@@ -224,6 +298,10 @@ public sealed partial class NetStats
         }
     }
 
+    /// <summary>
+    /// Reports the endpoint of this node as seen by another node.
+    /// </summary>
+    /// <param name="endpoint">The endpoint, for example <see cref="Netsphere.Packet.PingPacketResponse.SourceEndpoint"/>. Endpoints that are not public are ignored.</param>
     public void ReportEndpoint(IPEndPoint endpoint)
     {
         if (!NetAddress.Validate(endpoint.Address))
@@ -241,6 +319,11 @@ public sealed partial class NetStats
         }
     }
 
+    /// <summary>
+    /// Sets <see cref="OwnNetNode"/> for tests.
+    /// </summary>
+    /// <param name="address">The address.</param>
+    /// <param name="publicKey">The public key.</param>
     public void SetOwnNetNodeForTest(NetAddress address, EncryptionPublicKey publicKey)
     {
         this.OwnNetNode = new(address, publicKey);

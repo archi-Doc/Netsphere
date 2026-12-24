@@ -7,6 +7,13 @@ namespace Netsphere.Core;
 /// </summary>
 public enum TransmissionMode : ushort
 {
+    /// <summary>
+    /// A block.
+    /// </summary>
     Block,
+
+    /// <summary>
+    /// A stream.
+    /// </summary>
     Stream,
 }

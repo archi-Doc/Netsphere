@@ -9,11 +9,23 @@ namespace Netsphere;
 /// </summary>
 public interface ISignAndVerify : IValidatable
 {
+    /// <summary>
+    /// Gets or sets the public key of the signer. It is set when the object is signed.
+    /// </summary>
     SignaturePublicKey PublicKey { get; set; }
 
+    /// <summary>
+    /// Gets or sets the signature. Exclude this member from the signed data, for example with <c>[Key(n, Level = TinyhandWriter.DefaultSignatureLevel + 1)]</c>.
+    /// </summary>
     byte[] Signature { get; set; }
 
+    /// <summary>
+    /// Gets or sets the time of signing (<see cref="Mics.FastCorrected"/>).
+    /// </summary>
     long SignedMics { get; set; }
 
+    /// <summary>
+    /// Gets or sets a value that binds the signature to a connection (<see cref="Connection.EmbryoSalt"/>), which prevents the reuse of the object on another connection.
+    /// </summary>
     ulong Salt { get; set; }
 }

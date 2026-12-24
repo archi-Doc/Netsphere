@@ -9,13 +9,21 @@ namespace Netsphere.Responder;
 /// </summary>
 public class TestStreamResponder : INetResponder
 {
+    /// <summary>
+    /// The maximum length of the stream in bytes.
+    /// </summary>
     public const int MaxLength = 1024 * 1024 * 100;
 
+    /// <summary>
+    /// A shared instance.
+    /// </summary>
     public static readonly INetResponder Instance = new TestStreamResponder();
 
+    /// <inheritdoc/>
     public ulong DataId
         => 123456789;
 
+    /// <inheritdoc/>
     public void Respond(TransmissionContext transmissionContext)
     {
         if (!TinyhandSerializer.TryDeserialize<int>(transmissionContext.RentMemory.Memory.Span, out var size))

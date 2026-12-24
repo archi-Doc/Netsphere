@@ -12,6 +12,12 @@ public static class NetStatsHelper
     private const string DynDnsUri = "http://checkip.dyndns.org";
     private static readonly TimeSpan GetTimeout = TimeSpan.FromSeconds(1);
 
+    /// <summary>
+    /// Asks external web services (icanhazip.com) for the public addresses of this computer.
+    /// </summary>
+    /// <param name="port">The port of the returned address.</param>
+    /// <param name="cancellationToken">Cancels the queries.</param>
+    /// <returns>The address. It is not valid if all queries failed or took more than a second.</returns>
     public static async Task<NetAddress> GetOwnAddress(ushort port, CancellationToken cancellationToken = default)
     {
         var tasks = new Task<AddressQueryResult>[]
@@ -41,6 +47,11 @@ public static class NetStatsHelper
         return new NetAddress(ipv4, ipv6, port);
     }
 
+    /// <summary>
+    /// Asks icanhazip.com for the public IPv4 address of this computer.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the query.</param>
+    /// <returns>The result. Its address is <see langword="null"/> if the query failed or took more than a second.</returns>
     public static async Task<AddressQueryResult> GetIcanhazipIPv4(CancellationToken cancellationToken = default)
     {
         try
@@ -59,6 +70,11 @@ public static class NetStatsHelper
         }
     }
 
+    /// <summary>
+    /// Asks icanhazip.com for the public IPv6 address of this computer.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the query.</param>
+    /// <returns>The result. Its address is an IPv4 address if there is no IPv6 connection, and <see langword="null"/> if the query failed or took more than a second.</returns>
     public static async Task<AddressQueryResult> GetIcanhazipIPv6(CancellationToken cancellationToken = default)
     {
         try
@@ -78,6 +94,11 @@ public static class NetStatsHelper
         }
     }
 
+    /// <summary>
+    /// Asks checkip.dyndns.org for the public IPv4 address of this computer.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the query.</param>
+    /// <returns>The result. Its address is <see langword="null"/> if the query failed or took more than a second.</returns>
     public static async Task<AddressQueryResult> GetDynDns(CancellationToken cancellationToken = default)
     {
         try

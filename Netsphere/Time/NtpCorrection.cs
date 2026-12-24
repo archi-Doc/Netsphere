@@ -1,6 +1,5 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System.Diagnostics;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 
@@ -12,12 +11,17 @@ namespace Netsphere.Misc;
 [TinyhandObject(LockMemberName = "lockObject", ExplicitKeysOnly = true, UseServiceProvider = true)]
 public sealed partial class NtpCorrection
 {
+    /// <summary>
+    /// The recommended name of the file in which the application stores the correction with Tinyhand.
+    /// </summary>
     public const string Filename = "NtpCorrection.tinyhand";
 
     private const int ParallelNumber = 2;
     private const int MaxRoundtripMilliseconds = 1000;
+    private const int MaxAttempts = 3;
     private static readonly TimeSpan ReceiveTimeout = TimeSpan.FromSeconds(1);
-    private readonly string[] hostNames =
+    private int port = 123;
+    private string[] hostNames =
     {
         "pool.ntp.org",
         "time.aws.com",
@@ -63,6 +67,9 @@ public sealed partial class NtpCorrection
 
     private Lock lockObject = new();
 
+    /// <summary>
+    /// Gets or sets the time of the last correction by <see cref="Netsphere.Machines.NtpMachine"/>, in microseconds (UTC).
+    /// </summary>
     [Key(0)]
     public long LastCorrectedMics { get; set; }
 
@@ -79,11 +86,18 @@ public sealed partial class NtpCorrection
 
     #endregion
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="NtpCorrection"/> class. The service provider creates it.
+    /// </summary>
+    /// <param name="logger">The logger.</param>
     public NtpCorrection(ILogger<NtpCorrection> logger)
     {
         this.logger = logger;
     }
 
+    /// <summary>
+    /// Applies the stored correction. The deserializer calls this method.
+    /// </summary>
     [TinyhandOnDeserialized]
     public void OnDeserialized()
     {
@@ -98,6 +112,11 @@ public sealed partial class NtpCorrection
         }
     }
 
+    /// <summary>
+    /// Asks two servers for the time and updates the correction of <see cref="Time.GetCorrected()"/> and <see cref="Mics.GetCorrected()"/>. Other servers are tried if no server answers. A server is asked at most once an hour.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <returns>A task that completes when the servers answered or all of them failed. Check the result with <see cref="GetTimeOffset()"/>.</returns>
     public async Task Correct(CancellationToken cancellationToken)
     {
         using (this.lockObject.EnterScope())
@@ -138,20 +157,14 @@ Retry:
         }
     }
 
+    /// <summary>
+    /// Measures the difference between the clock of a server and the clock of this computer without applying it.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <returns>The difference to add to the clock of this computer. It is also zero if no server answered.</returns>
     public async Task<TimeSpan> SendAndReceiveOffset(CancellationToken cancellationToken = default)
     {
-        string? hostname;
-        using (this.lockObject.EnterScope())
-        {
-            hostname = this.goshujin.RoundtripMillisecondsChain.First?.HostnameValue;
-        }
-
-        if (string.IsNullOrEmpty(hostname))
-        {
-            return default;
-        }
-
-        var packet = await ExchangePacket(hostname, cancellationToken).ConfigureAwait(false);
+        var packet = await this.ExchangePacket(cancellationToken).ConfigureAwait(false);
         if (packet is null)
         {
             return default;
@@ -160,16 +173,16 @@ Retry:
         return packet.TimeOffset;
     }
 
+    /// <summary>
+    /// Measures the difference to a server once, and applies it to <see cref="Time.GetCorrected()"/>, <see cref="Mics.GetCorrected()"/>, and the timestamps of the logger.
+    /// </summary>
+    /// <param name="logger">Receives the result, or <see langword="null"/>.</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <returns>A task that completes when a server answered or three servers failed. Nothing is changed after a failure.</returns>
     public async Task CorrectMicsAndUnitLogger(ILogger? logger = default, CancellationToken cancellationToken = default)
     {
-        string? hostname;
-        using (this.lockObject.EnterScope())
-        {
-            hostname = this.goshujin.RoundtripMillisecondsChain.First?.HostnameValue;
-        }
-
         // SendAndReceiveOffset() returns zero on failure, which must not be applied as a measured offset.
-        var packet = string.IsNullOrEmpty(hostname) ? null : await ExchangePacket(hostname, cancellationToken).ConfigureAwait(false);
+        var packet = await this.ExchangePacket(cancellationToken).ConfigureAwait(false);
         if (packet is null)
         {
             logger?.GetWriter(LogLevel.Warning)?.Write("Correction failed");
@@ -191,6 +204,11 @@ Retry:
         logger?.GetWriter(LogLevel.Information)?.Write($"Corrected: {offset.ToString()}");
     }
 
+    /// <summary>
+    /// Asks one server at random to check the network.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <returns><see langword="true"/> if the server answered within a second.</returns>
     public async Task<bool> CheckConnection(CancellationToken cancellationToken)
     {
         if (this.hostNames.Length == 0)
@@ -199,12 +217,21 @@ Retry:
         }
 
         var hostname = this.hostNames[RandomVault.Xoshiro.NextInt32(this.hostNames.Length)];
-        return await ExchangePacket(hostname, cancellationToken).ConfigureAwait(false) is not null;
+        return await this.ExchangePacket(hostname, cancellationToken).ConfigureAwait(false) is not null;
     }
 
+    /// <summary>
+    /// Gets the current correction.
+    /// </summary>
+    /// <returns>The mean difference in milliseconds, and the number of servers it is based on. The number is zero if there is no correction.</returns>
     public (long MeanTimeoffset, int TimeoffsetCount) GetTimeOffset()
         => (this.meanTimeoffset, this.timeoffsetCount);
 
+    /// <summary>
+    /// Gets the corrected time (UTC).
+    /// </summary>
+    /// <param name="utcNow">The corrected time, or the time of this computer if there is no correction.</param>
+    /// <returns><see langword="true"/> if the time is corrected.</returns>
     public bool TryGetCorrectedUtcNow(out DateTime utcNow)
     {
         if (this.timeoffsetCount == 0)
@@ -219,6 +246,11 @@ Retry:
         }
     }
 
+    /// <summary>
+    /// Gets the corrected time in microseconds (UTC).
+    /// </summary>
+    /// <param name="mics">The corrected time, or the time of this computer if there is no correction.</param>
+    /// <returns><see langword="true"/> if the time is corrected.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryGetCorrectedMics(out long mics)
     {
@@ -234,6 +266,9 @@ Retry:
         }
     }
 
+    /// <summary>
+    /// Restores the list of servers, from which servers that did not answer were removed.
+    /// </summary>
     public void AddHostnames()
     {
         using (this.lockObject.EnterScope())
@@ -242,18 +277,50 @@ Retry:
         }
     }
 
-    private static async Task<NtpPacket?> ExchangePacket(string hostname, CancellationToken cancellationToken)
-    {// Cancels the receive itself on timeout; WaitAsync would leave it pending until the socket is disposed.
+    internal void SetHostnamesForTest(string[] hostNames, int port)
+    {
+        this.hostNames = hostNames;
+        this.port = port;
+    }
+
+    private async Task<NtpPacket?> ExchangePacket(CancellationToken cancellationToken)
+    {
+        string[] hostnames;
+        using (this.lockObject.EnterScope())
+        {
+            if (this.goshujin.Count == 0)
+            {// The instance is new (hosts are added on deserialization), or all hosts have failed.
+                this.AddHostnamesInternal();
+            }
+
+            hostnames = this.goshujin.RoundtripMillisecondsChain.Select(x => x.HostnameValue).Take(MaxAttempts).ToArray();
+        }
+
+        foreach (var x in hostnames)
+        {// The fastest host first.
+            var packet = await this.ExchangePacket(x, cancellationToken).ConfigureAwait(false);
+            if (packet is not null || cancellationToken.IsCancellationRequested)
+            {
+                return packet;
+            }
+        }
+
+        return default;
+    }
+
+    private async Task<NtpPacket?> ExchangePacket(string hostname, CancellationToken cancellationToken)
+    {// Cancels the name resolution and the receive on timeout; WaitAsync would leave them pending until the socket is disposed.
         using var client = new UdpClient();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(ReceiveTimeout);
         try
         {
-            client.Connect(hostname, 123);
-            var packet = NtpPacket.CreateSendPacket();
-            await client.SendAsync(packet.PacketData, timeout.Token).ConfigureAwait(false);
+            await client.Client.ConnectAsync(hostname, this.port, timeout.Token).ConfigureAwait(false);
+            var request = NtpPacket.CreateSendPacket();
+            await client.SendAsync(request.PacketData, timeout.Token).ConfigureAwait(false);
             var result = await client.ReceiveAsync(timeout.Token).ConfigureAwait(false);
-            return new NtpPacket(result.Buffer);
+            var response = new NtpPacket(result.Buffer);
+            return response.IsResponseTo(request) ? response : default;
         }
         catch
         {
@@ -280,7 +347,7 @@ Retry:
 
     private async ValueTask Process(string hostname, CancellationToken cancellationToken)
     {
-        var packet = await ExchangePacket(hostname, cancellationToken).ConfigureAwait(false);
+        var packet = await this.ExchangePacket(hostname, cancellationToken).ConfigureAwait(false);
         if (packet is null)
         {
             if (cancellationToken.IsCancellationRequested)

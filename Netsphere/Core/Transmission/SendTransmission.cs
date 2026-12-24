@@ -1,7 +1,6 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Diagnostics;
-using Arc.Collections;
 using Netsphere.Packet;
 
 namespace Netsphere.Core;
@@ -11,11 +10,34 @@ namespace Netsphere.Core;
 /// </summary>
 public enum NetTransmissionMode
 {
+    /// <summary>
+    /// Nothing has been sent or received yet.
+    /// </summary>
     Initial,
+
+    /// <summary>
+    /// A block that fits into a few packets.
+    /// </summary>
     Burst,
+
+    /// <summary>
+    /// A block that is sent under flow control.
+    /// </summary>
     Block,
+
+    /// <summary>
+    /// A stream.
+    /// </summary>
     Stream,
+
+    /// <summary>
+    /// A stream whose end has been queued.
+    /// </summary>
     StreamCompleted,
+
+    /// <summary>
+    /// The transmission has ended.
+    /// </summary>
     Disposed,
 }
 
@@ -84,6 +106,7 @@ internal sealed partial class SendTransmission : IDisposable
     private int sendGeneSerial;
     private int lastLossPosition;
     private long lastLossMics;
+    private StreamSignal? writerSignal;
 
     #endregion
 
@@ -115,6 +138,7 @@ internal sealed partial class SendTransmission : IDisposable
         }
 
         this.Mode = NetTransmissionMode.Disposed;
+        this.writerSignal?.Close();
         this.gene0?.Dispose(false);
         this.gene1?.Dispose(false);
         this.gene2?.Dispose(false);
@@ -160,26 +184,18 @@ internal sealed partial class SendTransmission : IDisposable
                 return task.IsCompletedSuccessfully ? task.Result : NetResult.Closed;
             }
 
-            try
-            {
-                var remainingMilliseconds = timeoutInMilliseconds < 0
-                    ? double.PositiveInfinity
-                    : Math.Max(0, timeoutInMilliseconds - Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-                var interval = TimeSpan.FromMilliseconds(Math.Min(remainingMilliseconds, NetConstants.WaitIntervalMilliseconds));
-                var result = await task.WaitAsync(interval, cancellationToken).ConfigureAwait(false);
-                return result;
-            }
-            catch (TimeoutException)
-            {
-                if (timeoutInMilliseconds >= 0 && Stopwatch.GetElapsedTime(started).TotalMilliseconds >= timeoutInMilliseconds)
-                {
-                    return NetResult.Timeout;
-                }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            if (cancellationToken.IsCancellationRequested)
             {// Report cancellation as a result, like the other stream operations, instead of throwing from SendStream.Complete.
                 return NetResult.Canceled;
             }
+
+            var interval = NetHelper.GetWaitInterval(started, timeoutInMilliseconds < 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(timeoutInMilliseconds));
+            if (interval == TimeSpan.Zero)
+            {
+                return NetResult.Timeout;
+            }
+
+            await ((Task)task).WaitAsync(interval, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
 
@@ -390,6 +406,7 @@ internal sealed partial class SendTransmission : IDisposable
             var bufferGenes = Math.Min(this.Connection.Agreement.StreamBufferGenes, info.NumberOfGenes + 1); // +1 for last complete gene.
             this.genes.GeneSerialListChain.Resize(bufferGenes);
             this.MaxReceivePosition = bufferGenes;
+            this.writerSignal = new();
         }
 
         return NetResult.Success;
@@ -420,6 +437,11 @@ internal sealed partial class SendTransmission : IDisposable
                 return false;
             }
 
+            if (chain.Count == 0)
+            {// The peer has acknowledged everything, so it is not responsible for the time spent idle.
+                this.Connection.UpdateLastEventMics();
+            }
+
             var gene = new SendGene(this);
             BytePool.RentedMemory rentMemory;
             if (this.GeneSerialMax == 0)
@@ -437,6 +459,7 @@ internal sealed partial class SendTransmission : IDisposable
             this.GeneSerialMax++;
             // Stream -> StreamCompleted
             this.Mode = NetTransmissionMode.StreamCompleted;
+            this.writerSignal?.Set();
         }
 
         this.Connection.AddSend(this);
@@ -454,18 +477,19 @@ internal sealed partial class SendTransmission : IDisposable
         try
         {
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                return await this.ProcessSendCore(stream, dataControl, buffer, cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                gate.Release();
-            }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             return NetResult.Canceled;
+        }
+
+        try
+        {
+            return await this.ProcessSendCore(stream, dataControl, buffer, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
         }
     }
 
@@ -534,7 +558,6 @@ internal sealed partial class SendTransmission : IDisposable
 
         var completeFlag = false;
         int lossPosition = -1;
-        var congestionControl = this.Connection.GetCongestionControl();
         using (this.lockObject.EnterScope())
         {
             // if (this.Mode == NetTransmissionMode.Burst)
@@ -687,7 +710,7 @@ internal sealed partial class SendTransmission : IDisposable
 
                 if (NetConstants.LogLowLevelNet)
                 {
-                    this.Connection.Logger.GetWriter(LogLevel.Debug)?.Write($"Loss detected Start: {startPosition} Loss: {lossPosition} In-flight: {congestionControl.NumberInFlight}");
+                    this.Connection.Logger.GetWriter(LogLevel.Debug)?.Write($"Loss detected Start: {startPosition} Loss: {lossPosition} In-flight: {this.Connection.GetCongestionControl().NumberInFlight}");
                 }
 
                 for (int i = startPosition, end = Math.Min(lossPosition, c.EndPosition); i < end; i++)
@@ -712,6 +735,10 @@ internal sealed partial class SendTransmission : IDisposable
                 // Remove from sendTransmissions and dispose.
                 this.Goshujin = null;
                 this.DisposeInternal();
+            }
+            else
+            {
+                this.SignalWriter();
             }
         }
     }
@@ -740,6 +767,7 @@ internal sealed partial class SendTransmission : IDisposable
             if (maxReceivePosition >= 0 && (this.Mode == NetTransmissionMode.Stream || this.Mode == NetTransmissionMode.StreamCompleted))
             {
                 this.UpdateReceiveWindow(maxReceivePosition);
+                this.SignalWriter();
                 return maxReceivePosition > 0;
             }
 
@@ -769,6 +797,15 @@ internal sealed partial class SendTransmission : IDisposable
         }
     }
 
+    private void SignalWriter()
+    {// using (this.lockObject.EnterScope())
+        if (this.MaxReceivePosition == 0 ||
+            (this.GeneSerialMax < this.MaxReceivePosition && this.genes?.GeneSerialListChain.CanAdd == true))
+        {// The receiver disposed the stream, or both the receive window and the local buffer have space.
+            this.writerSignal?.Set();
+        }
+    }
+
     private async ValueTask<NetResult> ProcessSendCore(SendStreamBase stream, DataControl dataControl, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         if (buffer.Length > stream.RemainingLength)
@@ -794,11 +831,21 @@ internal sealed partial class SendTransmission : IDisposable
             return NetResult.Success;
         }
 
+        if (this.writerSignal is not { } signal)
+        {
+            return NetResult.Closed;
+        }
+
         var addSend = false;
+        var sendKnock = true;
         var delay = NetConstants.InitialSendStreamDelayMilliseconds;
         while (true)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return NetResult.Canceled;
+            }
+
             if (this.Mode == NetTransmissionMode.StreamCompleted)
             {
                 return buffer.IsEmpty ? NetResult.Success : NetResult.Completed;
@@ -818,7 +865,7 @@ internal sealed partial class SendTransmission : IDisposable
             {// MaxReceivePosition becomes 0 if the server's ReceiveTransmission is disposed.
                 return NetResult.Canceled;
             }
-            else if (this.GeneSerialMax >= this.MaxReceivePosition)
+            else if (sendKnock && this.GeneSerialMax >= this.MaxReceivePosition)
             {
                 SendKnockFrame();
             }
@@ -847,6 +894,11 @@ internal sealed partial class SendTransmission : IDisposable
                 while (this.GeneSerialMax < this.MaxReceivePosition &&
                     chain.CanAdd)
                 {
+                    if (chain.Count == 0)
+                    {// The peer has acknowledged everything, so it is not responsible for the time spent idle.
+                        this.Connection.UpdateLastEventMics();
+                    }
+
                     // Debug.Assert(chain.CanAdd); // Consumed < items.Length;
                     int size;
                     var gene = new SendGene(this);
@@ -905,11 +957,18 @@ internal sealed partial class SendTransmission : IDisposable
 
             // Both the peer's receive window and the local ACK buffer can be full.
             // A KnockResponse may advance the former before ACKs release the latter.
-            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-            delay = Math.Min(delay << 1, NetConstants.MaxSendStreamDelayMilliseconds);
-            if (this.Connection.CloseIfTransmissionHasTimedOut())
+            using (cancellationToken.UnsafeRegister(static x => ((StreamSignal)x!).Set(), signal))
             {
-                return NetResult.Closed;
+                sendKnock = !await signal.Wait(delay).ConfigureAwait(false);
+            }
+
+            if (sendKnock)
+            {// No progress: the window update may have been lost, so ask for it again.
+                delay = Math.Min(delay << 1, NetConstants.MaxSendStreamDelayMilliseconds);
+                if (this.Connection.CloseIfTransmissionHasTimedOut())
+                {
+                    return NetResult.Closed;
+                }
             }
         }
 

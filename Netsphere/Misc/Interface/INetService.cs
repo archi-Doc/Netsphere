@@ -5,23 +5,30 @@ using Netsphere.Crypto;
 namespace Netsphere;
 
 /// <summary>
-/// Marks an interface as a network service contract.
+/// The base of all network services. Declare an interface that inherits it, and apply <see cref="NetServiceAttribute"/>.
 /// </summary>
 /// <remarks>
-/// Apply <see cref="NetServiceAttribute"/>. Methods return <see cref="Task"/> or <see cref="Task{TResult}"/>, or use a final ref <see cref="ResponseChannel{TResponse}"/> parameter with a void return type.
-/// Use <see cref="NetResult"/> or <see cref="NetResultAndValue{TValue}"/> results to expose transport failures.
-/// A trailing cancellation token stops the client operation and is not forwarded to the handler.
-/// Rented memory parameters are borrowed. When returning rented memory backed by the request buffer,
-/// return the borrowed value or a slice without acquiring another reference. A different response buffer
-/// must carry an owned reference, which is transferred to the transport.
+/// A service method has one of these forms, where the parameters and results are serialized by Tinyhand:
+/// <list type="bullet">
+/// <item><description><c>Task&lt;NetResultAndValue&lt;T&gt;&gt; Method(...)</c> or <c>Task&lt;NetResult&gt; Method(...)</c>: the caller can detect every failure. Recommended.</description></item>
+/// <item><description><c>Task&lt;T?&gt; Method(...)</c>: returns <see langword="default"/> on failure.</description></item>
+/// <item><description><c>Task Method(...)</c>: failures are not reported.</description></item>
+/// <item><description><c>Task&lt;ReceiveStream?&gt; Method(...)</c>: the server sends a stream.</description></item>
+/// <item><description><c>Task&lt;SendStream?&gt; Method(..., long maxLength)</c>: the client sends a stream.</description></item>
+/// <item><description><c>Task&lt;SendStreamAndReceive&lt;T&gt;?&gt; Method(..., long maxLength)</c>: the client sends a stream and receives a response.</description></item>
+/// <item><description><c>void Method(..., ref ResponseChannel&lt;T&gt; channel)</c>: the client receives the response in a callback. The server method is synchronous.</description></item>
+/// </list>
+/// A <see cref="CancellationToken"/> can be the last parameter of methods that return a task. It stops only the wait of the client; the server method receives <see langword="default"/>.<br/>
+/// Parameters of type <see cref="Memory{T}"/> or rented memory are valid only until the server method returns. Such a parameter, or a slice of it, can be returned as the response without acquiring another reference. Any other rented memory that is returned must be an owned reference, which the library releases after sending.
 /// </remarks>
 public interface INetService
 {
 }
 
 /// <summary>
-/// Adds a signed connection-agreement update operation to a service.
+/// Lets a client raise the limits of a connection, for example <see cref="ConnectionAgreement.MaxStreamLength"/>, if the server approves.
 /// </summary>
+/// <remarks>When the method returns <see cref="NetResult.Success"/>, both sides raise their limits to the requested values.</remarks>
 public interface INetServiceWithUpdateAgreement : INetService
 {
     /// <summary>
@@ -35,8 +42,9 @@ public interface INetServiceWithUpdateAgreement : INetService
 }
 
 /// <summary>
-/// Adds an operation that enables bidirectional communication on a connection.
+/// Lets a client allow the server to call services of the client, if the server approves.
 /// </summary>
+/// <remarks>Before calling the method, the client enables its services with the context of <see cref="ClientConnection.PrepareBidirectionalConnection"/>. When the method returns <see cref="NetResult.Success"/>, the server can use <see cref="ServerConnection.PrepareBidirectionalConnection"/>.</remarks>
 public interface INetServiceWithConnectBidirectionally : INetService
 {
     /// <summary>
@@ -49,8 +57,9 @@ public interface INetServiceWithConnectBidirectionally : INetService
 }
 
 /// <summary>
-/// Adds token authentication to a network service.
+/// Declares a method that authenticates a client. The service implements the policy.
 /// </summary>
+/// <remarks>If it is sufficient to compare the public key in service methods, use <see cref="ClientConnection.SetAuthenticationToken"/>, which requires no service.</remarks>
 public interface INetServiceWithAuthenticate : INetService
 {
     /// <summary>

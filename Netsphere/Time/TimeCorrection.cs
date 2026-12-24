@@ -24,7 +24,14 @@ public partial class TimeCorrection
     /// </summary>
     public enum Result
     {
+        /// <summary>
+        /// There are not enough samples. The time of this computer is returned.
+        /// </summary>
         NotCorrected,
+
+        /// <summary>
+        /// The time is corrected.
+        /// </summary>
         Corrected,
     }
 
@@ -70,6 +77,10 @@ public partial class TimeCorrection
         return Result.Corrected;
     }
 
+    /// <summary>
+    /// Adds a sample, for example the time reported by another node. The mean of the middle half of the samples is used, so that wrong samples have little effect.
+    /// </summary>
+    /// <param name="utcMics">The current time in microseconds (UTC) according to the source.</param>
     public static void AddCorrection(long utcMics)
     {
         var difference = utcMics - (Mics.GetSystem() + initialDifference);
@@ -123,8 +134,14 @@ public partial class TimeCorrection
         return diff;
     }
 
+    /// <summary>
+    /// Gets the time at which the process started, in microseconds (UTC).
+    /// </summary>
     public static long InitialUtcMics { get; }
 
+    /// <summary>
+    /// Gets the value of <see cref="Mics.GetSystem()"/> at which the process started.
+    /// </summary>
     public static long InitialSystemMics { get; }
 
     private static long initialDifference;

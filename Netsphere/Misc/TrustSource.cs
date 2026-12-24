@@ -13,6 +13,21 @@ namespace Netsphere;
 [TinyhandObject]
 public sealed partial class TrustSource<T>
 {
+    /// <summary>
+    /// The number of recent observations that the parameterless constructor keeps.
+    /// </summary>
+    public const int DefaultCapacity = 32;
+
+    /// <summary>
+    /// The trust threshold that the parameterless constructor uses.
+    /// </summary>
+    public const int DefaultTrustMinimum = 4;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="TrustSource{T}"/> class. It is empty.
+    /// </summary>
+    /// <param name="capacity">The number of recent observations to keep.</param>
+    /// <param name="trustMinimum">The number of observations required to fix a value.</param>
     public TrustSource(int capacity, int trustMinimum)
     {
         Debug.Assert(capacity > 0);
@@ -24,9 +39,12 @@ public sealed partial class TrustSource<T>
         this.counterPool = new(() => new(), this.Capacity);
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="TrustSource{T}"/> class. It uses <see cref="DefaultCapacity"/> and <see cref="DefaultTrustMinimum"/>.
+    /// </summary>
     public TrustSource()
-    {
-        this.counterPool = default!;
+        : this(DefaultCapacity, DefaultTrustMinimum)
+    {// Deserialization creates the instance here. The capacity and the threshold are not serialized.
     }
 
     [TinyhandObject]
@@ -82,16 +100,31 @@ public sealed partial class TrustSource<T>
 
     #region FieldAndProperty
 
+    /// <summary>
+    /// Gets the number of recent observations to keep. It is not serialized.
+    /// </summary>
     [IgnoreMember]
     public int Capacity { get; private set; }
 
+    /// <summary>
+    /// Gets the number of observations required to fix a value. It is not serialized.
+    /// </summary>
     [IgnoreMember]
     public int TrustMinimum { get; private set; }
 
+    /// <summary>
+    /// Gets the number of observations.
+    /// </summary>
     public int Count => this.items.Count;
 
+    /// <summary>
+    /// Gets a value indicating whether a value is fixed, that is, trusted.
+    /// </summary>
     public bool IsFixed => this.isFixed;
 
+    /// <summary>
+    /// Gets a value indicating whether there are enough observations, but they do not agree on a value.
+    /// </summary>
     public bool IsInconsistent => !this.isFixed && this.IsAboveMinimum;
 
     /// <summary>
@@ -119,6 +152,10 @@ public sealed partial class TrustSource<T>
 
     #endregion
 
+    /// <summary>
+    /// Adds an observation. The oldest observation is discarded when the capacity is reached. If another value becomes trusted, the collection is cleared.
+    /// </summary>
+    /// <param name="value">The observed value.</param>
     public void Add(T value)
     {
         using (this.lockObject.EnterScope())
@@ -202,6 +239,11 @@ public sealed partial class TrustSource<T>
         }
     }
 
+    /// <summary>
+    /// Gets the trusted value.
+    /// </summary>
+    /// <param name="value">The value.</param>
+    /// <returns><see langword="true"/> if a value is fixed.</returns>
     public bool TryGetFixed([MaybeNullWhen(false)] out T value)
     {// isFixed and fixedValue change together under the lock; reading them without it can pair a fixed state with a default value.
         using (this.lockObject.EnterScope())
@@ -211,6 +253,12 @@ public sealed partial class TrustSource<T>
         }
     }
 
+    /// <summary>
+    /// Gets the trusted value, or the most frequent value if none is trusted yet.
+    /// </summary>
+    /// <param name="value">The value.</param>
+    /// <param name="isFixed"><see langword="true"/> if the value is trusted.</param>
+    /// <returns><see langword="true"/> if there is a value.</returns>
     public bool TryGet([MaybeNullWhen(false)] out T value, out bool isFixed)
     {
         using (this.lockObject.EnterScope())
@@ -237,6 +285,9 @@ public sealed partial class TrustSource<T>
         }
     }
 
+    /// <summary>
+    /// Removes all observations and the trusted value.
+    /// </summary>
     public void Clear()
     {
         using (this.lockObject.EnterScope())

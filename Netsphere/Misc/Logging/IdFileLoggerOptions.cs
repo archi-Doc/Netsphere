@@ -7,6 +7,9 @@ namespace Netsphere.Logging;
 /// </summary>
 public record class IdFileLoggerOptions : FileLogOutputOptions
 {
+    /// <summary>
+    /// Initializes a new instance of the <see cref="IdFileLoggerOptions"/> class. The queue holds up to 10,000 events.
+    /// </summary>
     public IdFileLoggerOptions()
     {
         this.FormatterOptions = new SimpleLogFormatterOptions(true) with

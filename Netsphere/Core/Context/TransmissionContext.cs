@@ -1,6 +1,5 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Netsphere.Core;
 using Netsphere.Crypto;
@@ -18,10 +17,15 @@ public interface ITransmissionContextInternal
 }
 
 /// <summary>
-/// Provides request data, connection state, and response operations for one transmission.
+/// Represents a request that is being handled on the server: its connection, its streams, and its result.
 /// </summary>
+/// <remarks>Service methods get it from <see cref="Current"/>; filters and responders receive it as a parameter. Do not use it concurrently, or after the request has been handled.</remarks>
 public sealed class TransmissionContext : ITransmissionContextInternal
 {
+    /// <summary>
+    /// Gets the context of the request being handled. Use it only inside a service method, filter, or responder.
+    /// </summary>
+    /// <remarks>The value flows with <c>await</c>. It is <see langword="null"/> outside a request, and always <see langword="null"/> on the client side.</remarks>
     public static TransmissionContext Current => AsyncLocal.Value!;
 
     internal static AsyncLocal<TransmissionContext?> AsyncLocal = new();
@@ -33,29 +37,69 @@ public sealed class TransmissionContext : ITransmissionContextInternal
         this.DataKind = dataKind;
         this.DataId = dataId;
         this.RentMemory = toBeShared;
+        this.IsRequestMemory = true;
     }
 
     #region FieldAndProperty
 
+    /// <summary>
+    /// Gets a value indicating whether the client has authenticated with <see cref="ClientConnection.SetAuthenticationToken(AuthenticationToken)"/>.
+    /// </summary>
     public bool IsAuthenticated
         => this.ServerConnection.GetContext().AuthenticationToken is not null;
 
+    /// <summary>
+    /// Gets the connection on which the request was received.
+    /// </summary>
     public ServerConnection ServerConnection { get; } // => this.ConnectionContext.ServerConnection;
 
+    /// <summary>
+    /// Gets the id of the transmission, which is unique within the connection.
+    /// </summary>
     public uint TransmissionId { get; }
 
+    /// <summary>
+    /// Gets the kind of the request: 0 for a block that is handled by a responder, or 1 for a call or stream that is handled by a service.
+    /// </summary>
     public uint DataKind { get; } // 0:Block, 1:RPC, 2:Control
 
+    /// <summary>
+    /// Gets the id of the service method or responder.
+    /// </summary>
     public ulong DataId { get; }
 
     /// <summary>
     /// Gets or sets the owned request or response buffer. Return the previous lease before replacing it.
     /// </summary>
-    public BytePool.RentedMemory RentMemory { get; set; }
+    public BytePool.RentedMemory RentMemory
+    {
+        get
+        {
+            return field;
+        }
 
+        set
+        {
+            field = value;
+            this.IsRequestMemory = false;
+        }
+    }
+
+    /// <summary>
+    /// Gets or sets the result reported to the client if the service method finishes without sending a response itself.
+    /// </summary>
+    /// <remarks>Set it in filters that do not continue, for example to <see cref="NetResult.NotAuthenticated"/>, and in stream methods that fail. In other service methods the return value determines the result.</remarks>
     public NetResult Result { get; set; }
 
+    /// <summary>
+    /// Gets a value indicating whether a response has been sent or a response stream has been opened. Only one response is possible.
+    /// </summary>
     public bool IsSent { get; private set; }
+
+    /// <summary>
+    /// Gets a value indicating whether <see cref="RentMemory"/> still holds the received request, because neither a filter nor the service method has replaced it.
+    /// </summary>
+    internal bool IsRequestMemory { get; private set; }
 
     private ReceiveStream? receiveStream;
 
@@ -66,10 +110,18 @@ public sealed class TransmissionContext : ITransmissionContextInternal
     /*public bool TryGetAuthenticationToken([MaybeNullWhen(false)] out AuthenticationToken authenticationToken)
         => this.ServerConnection.GetContext().TryGetAuthenticationToken(out authenticationToken);*/
 
+    /// <summary>
+    /// Determines whether the client has authenticated with a public key.
+    /// </summary>
+    /// <param name="publicKey">The expected public key.</param>
+    /// <returns><see langword="true"/> if the client has authenticated with this key.</returns>
     public bool AuthenticationTokenEquals(SignaturePublicKey publicKey)
         => this.ServerConnection.GetContext().AuthenticationToken is { } t &&
         t.PublicKey.Equals(publicKey);
 
+    /// <summary>
+    /// Returns the request buffer to its pool. Responders call this method after they have read <see cref="RentMemory"/>.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Return()
     {
@@ -137,6 +189,13 @@ public sealed class TransmissionContext : ITransmissionContextInternal
         this.RentMemory = response;
     }
 
+    /// <summary>
+    /// Sends the response without waiting for its delivery. Responders call this method; service methods return a value instead.
+    /// </summary>
+    /// <typeparam name="TSend">The type of the response. A <see cref="NetResult"/> is sent as the result of the request.</typeparam>
+    /// <param name="data">The response. If it is <see langword="null"/>, the client receives <see cref="NetResult.Success"/> without a value.</param>
+    /// <param name="dataId">The data id, which is usually the id of the request.</param>
+    /// <returns><see cref="NetResult.Success"/> if sending has started, <see cref="NetResult.InvalidOperation"/> if a response was already sent, or another error.</returns>
     public NetResult SendAndForget<TSend>(TSend data, ulong dataId = 0)
     {
         if (!this.ServerConnection.IsActive)
@@ -151,6 +210,10 @@ public sealed class TransmissionContext : ITransmissionContextInternal
         if (typeof(TSend) == typeof(NetResult))
         {
             return this.SendAndForget(BytePool.RentedMemory.Empty, (ulong)Unsafe.As<TSend, NetResult>(ref data));
+        }
+        else if (data is null)
+        {// Without a value, the client receives only the result.
+            return this.SendResultAndForget(NetResult.Success);
         }
 
         if (!NetHelper.TrySerialize(data, out var rentMemory))
@@ -176,12 +239,29 @@ public sealed class TransmissionContext : ITransmissionContextInternal
         return result; // SendTransmission is automatically disposed either upon completion of transmission or in case of an Ack timeout.
     }
 
+    /// <summary>
+    /// Gets the stream sent by the client. Call it in service methods that return <see cref="SendStream"/>.
+    /// </summary>
+    /// <returns>The stream. Read it until <see cref="NetResult.Completed"/> is returned.</returns>
+    /// <exception cref="InvalidOperationException">The request is not a stream.</exception>
     public ReceiveStream GetReceiveStream()
         => this.receiveStream ?? throw new InvalidOperationException();
 
+    /// <summary>
+    /// Gets the stream sent by the client. Call it in service methods that return <see cref="SendStreamAndReceive{TReceive}"/>.
+    /// </summary>
+    /// <typeparam name="TResponse">The type of the response, which must be the type argument of <see cref="SendStreamAndReceive{TReceive}"/>.</typeparam>
+    /// <returns>The stream. Read it until <see cref="NetResult.Completed"/> is returned, and then call <see cref="ReceiveStream{TResponse}.SendAndDispose(TResponse)"/>.</returns>
+    /// <exception cref="InvalidOperationException">The request is not a stream.</exception>
     public ReceiveStream<TResponse> GetReceiveStream<TResponse>()
         => new ReceiveStream<TResponse>(this, this.GetReceiveStream());
 
+    /// <summary>
+    /// Opens the response stream. Call it in service methods that return <see cref="ReceiveStream"/>.
+    /// </summary>
+    /// <param name="maxLength">The maximum number of bytes to send. It must not exceed <see cref="ConnectionAgreement.MaxStreamLength"/> of the connection.</param>
+    /// <param name="dataId">A value that the client can read from <see cref="ReceiveStream.DataId"/>, for example a hash of the data.</param>
+    /// <returns>The result, and the stream if successful. Send the data and call <see cref="SendStream.Complete(CancellationToken)"/>; the service method then returns <see langword="null"/>.</returns>
     public (NetResult Result, SendStream? Stream) GetSendStream(long maxLength, ulong dataId = 0)
     {
         if (this.sendStream is not null)
@@ -196,7 +276,7 @@ public sealed class TransmissionContext : ITransmissionContextInternal
 
         if (!this.ServerConnection.IsActive)
         {
-            return (NetResult.Canceled, default);
+            return (NetResult.Closed, default);
         }
         else if (!this.ServerConnection.Agreement.CheckStreamLength(maxLength))
         {

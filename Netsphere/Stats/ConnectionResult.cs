@@ -7,6 +7,13 @@ namespace Netsphere.Stats;
 /// </summary>
 public enum ConnectionResult
 {
+    /// <summary>
+    /// The node answered.
+    /// </summary>
     Success,
+
+    /// <summary>
+    /// The node did not answer.
+    /// </summary>
     Failure,
 }

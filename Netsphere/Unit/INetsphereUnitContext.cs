@@ -1,28 +1,30 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using Microsoft.Extensions.DependencyInjection;
-
 namespace Netsphere;
 
 /// <summary>
-/// Registers network services and their implementations during unit configuration.
+/// Registers the implementations of network services while the unit is configured.
 /// </summary>
+/// <remarks>
+/// Classes marked with <see cref="NetObjectAttribute"/> are registered automatically if their assembly is loaded when the unit is built.
+/// Register a class explicitly if its assembly is not loaded yet, if several assemblies implement the service, or to create the object with a factory.
+/// </remarks>
 public interface INetsphereUnitContext
 {
     /// <summary>
-    /// Registers a network service interface and its implementation type.
+    /// Registers the implementation of a service. An object is created for each connection.
     /// </summary>
-    /// <typeparam name="TNetService">The type of the net service to add.</typeparam>
-    /// <typeparam name="TNetObject">The implementation type for the service.</typeparam>
+    /// <typeparam name="TNetService">The service interface.</typeparam>
+    /// <typeparam name="TNetObject">The class that implements the service. It must be marked with <see cref="NetObjectAttribute"/>.</typeparam>
     void AddNetService<TNetService, TNetObject>()
         where TNetService : class, INetService
         where TNetObject : class, TNetService;
 
     /// <summary>
-    /// Registers the specified net service type and its implementation using a factory method.
+    /// Registers the implementation of a service with a factory, which is called for each connection. Return the same object to share it between connections.
     /// </summary>
-    /// <typeparam name="TNetService">The type of the net service to add.</typeparam>
-    /// <typeparam name="TNetObject">The implementation type for the service.</typeparam>
+    /// <typeparam name="TNetService">The service interface.</typeparam>
+    /// <typeparam name="TNetObject">The class that implements the service. It must be marked with <see cref="NetObjectAttribute"/>.</typeparam>
     /// <param name="factory">
     /// A factory function that takes an <see cref="IServiceProvider"/> and returns an instance of <typeparamref name="TNetObject"/>.
     /// </param>

@@ -18,12 +18,13 @@ namespace Netsphere;
 internal readonly record struct Embryo(ulong Salt, byte[] Key, byte[] Iv);
 
 /// <summary>
-/// Manages an encrypted connection, its transmission limits, and its lifetime.
+/// Represents an encrypted connection between two nodes. <see cref="ClientConnection"/> is the side that connected, and <see cref="ServerConnection"/> is the side that accepted.
 /// </summary>
 public abstract class Connection : IDisposable
 {
     private const int LowerRttLimit = 5_000; // 5ms
     private const int UpperRttLimit = 1_000_000; // 1000ms
+    private const int MaxTaichi = 1 << 20;
     private const int DefaultRtt = 100_000; // 100ms
     internal const int EmbryoSize = 64;
 
@@ -32,8 +33,19 @@ public abstract class Connection : IDisposable
     /// </summary>
     public enum ConnectMode
     {
+        /// <summary>
+        /// Returns an open or recently closed connection to the same endpoint and public key, or creates a connection if there is none.
+        /// </summary>
         ReuseIfAvailable,
+
+        /// <summary>
+        /// Returns an existing connection as <see cref="ReuseIfAvailable"/> does, or <see langword="null"/> if there is none.
+        /// </summary>
         ReuseOnly,
+
+        /// <summary>
+        /// Always creates a connection.
+        /// </summary>
         NoReuse,
     }
 
@@ -42,28 +54,58 @@ public abstract class Connection : IDisposable
     /// </summary>
     public enum State
     {
+        /// <summary>
+        /// The connection can be used.
+        /// </summary>
         Open,
+
+        /// <summary>
+        /// The connection was closed by either side or after a period of inactivity. It may be opened again by <see cref="ConnectMode.ReuseIfAvailable"/>, or by a packet of the client on the server side.
+        /// </summary>
         Closed,
+
+        /// <summary>
+        /// The connection was released and cannot be used anymore.
+        /// </summary>
         Disposed,
     }
 
     #region FieldAndProperty
 
+    /// <summary>
+    /// Gets the options and keys of this node.
+    /// </summary>
     public NetBase NetBase { get; }
 
+    /// <summary>
+    /// Gets the terminal that owns this connection.
+    /// </summary>
     public NetTerminal NetTerminal => this.ConnectionTerminal.NetTerminal;
 
     internal ConnectionTerminal ConnectionTerminal { get; }
 
     internal PacketTerminal PacketTerminal { get; }
 
+    /// <summary>
+    /// Gets the identifier shared by both sides of the connection.
+    /// </summary>
     public ulong ConnectionId { get; }
 
+    /// <summary>
+    /// Gets the last four hexadecimal digits of <see cref="ConnectionId"/>, used in logs.
+    /// </summary>
     public string ConnectionIdText
         => ((ushort)this.ConnectionId).ToString("x4");
 
+    /// <summary>
+    /// Gets the address and public key of the connected node.
+    /// </summary>
+    /// <remarks>On a server connection this is the endpoint from which the client is seen and the encryption key the client uses, which is a temporary key when the client connects through relays.</remarks>
     public NetNode DestinationNode { get; }
 
+    /// <summary>
+    /// Gets the endpoint to which the packets of this connection are sent.
+    /// </summary>
     public NetEndpoint DestinationEndpoint { get; internal set; }
 
     /// <summary>
@@ -74,58 +116,114 @@ public abstract class Connection : IDisposable
     /// </summary>
     public int MinimumNumberOfRelays { get; internal set; }
 
+    /// <summary>
+    /// Gets the limits of this connection. The server decides the initial values with <see cref="NetBase.DefaultAgreement"/>.
+    /// </summary>
+    /// <remarks>Treat this object as read-only. Use <see cref="INetServiceWithUpdateAgreement"/> to change the limits on both sides.</remarks>
     public ConnectionAgreement Agreement { get; private set; } = ConnectionAgreement.Default;
 
+    /// <summary>
+    /// Gets the current state of the connection.
+    /// </summary>
     public State CurrentState
     {
         get => this.currentState;
         private set => this.currentState = value;
     }
 
+    /// <summary>
+    /// Gets a value indicating whether this is the client side (<see cref="ClientConnection"/>).
+    /// </summary>
     public abstract bool IsClient { get; }
 
+    /// <summary>
+    /// Gets a value indicating whether this is the server side (<see cref="ServerConnection"/>).
+    /// </summary>
     public abstract bool IsServer { get; }
 
+    /// <summary>
+    /// Gets a value indicating whether the connection is open and its terminal is running.
+    /// </summary>
     public bool IsActive
         => this.NetTerminal.IsActive && this.CurrentState == State.Open;
 
+    /// <summary>
+    /// Gets a value indicating whether the state is <see cref="State.Open"/>.
+    /// </summary>
     public bool IsOpen
         => this.CurrentState == State.Open;
 
+    /// <summary>
+    /// Gets a value indicating whether the state is <see cref="State.Closed"/>.
+    /// </summary>
     public bool IsClosed
         => this.CurrentState == State.Closed;
 
+    /// <summary>
+    /// Gets a value indicating whether the state is <see cref="State.Disposed"/>.
+    /// </summary>
     public bool IsDisposed
         => this.CurrentState == State.Disposed;
 
+    /// <summary>
+    /// Gets a value indicating whether the state is <see cref="State.Closed"/> or <see cref="State.Disposed"/>.
+    /// </summary>
     public bool IsClosedOrDisposed
         => this.CurrentState == State.Closed || this.CurrentState == State.Disposed;
 
+    /// <summary>
+    /// Gets the smoothed round-trip time in microseconds.
+    /// </summary>
     public int SmoothedRtt
         => this.smoothedRtt;
 
+    /// <summary>
+    /// Gets the shortest round-trip time in microseconds.
+    /// </summary>
     public int MinimumRtt
         => this.minimumRtt == 0 ? this.smoothedRtt : this.minimumRtt;
 
+    /// <summary>
+    /// Gets the most recent round-trip time in microseconds.
+    /// </summary>
     public int LatestRtt
         => this.latestRtt;
 
+    /// <summary>
+    /// Gets the variation of the round-trip time in microseconds.
+    /// </summary>
     public int RttVar
         => this.rttvar;
 
     // this.smoothedRtt + Math.Max(this.rttvar * 4, 1_000) + NetConstants.AckDelayMics; // 10ms
+
+    /// <summary>
+    /// Gets the time in microseconds after which an unacknowledged packet is sent again.
+    /// </summary>
     public int RetransmissionTimeout
         => this.smoothedRtt + (this.smoothedRtt >> 2) + (this.rttvar << 2) + NetConstants.AckDelayMics;
 
+    /// <summary>
+    /// Gets the current retransmission interval in microseconds. It doubles while packets stay unacknowledged, up to one second.
+    /// </summary>
     public int TaichiTimeout
-        => (int)Math.Min((long)this.RetransmissionTimeout * this.Taichi, int.MaxValue);
+        => this.GetTaichiTimeout(this.Taichi);
 
+    /// <summary>
+    /// Gets the number of data packets that were sent for the first time.
+    /// </summary>
     public int SendCount
         => this.sendCount;
 
+    /// <summary>
+    /// Gets the number of data packets that were sent again.
+    /// </summary>
     public int ResendCount
         => this.resendCount;
 
+    /// <summary>
+    /// Gets the ratio of first transmissions to all sent data packets; 1.0 means that nothing was sent again.
+    /// </summary>
     public double DeliveryRatio
     {
         get
@@ -142,6 +240,21 @@ public abstract class Connection : IDisposable
 
     internal int ReceiveTransmissionsCount
         => this.receiveReceivedList.Count;
+
+    /// <summary>
+    /// Gets how long a transmission is kept without progress.
+    /// </summary>
+    internal long MaxIdleTransmissionMics
+        => Math.Max(NetConstants.TransmissionTimeoutMics, Mics.FromTimeSpan(this.Agreement.TransmissionTimeout) + NetConstants.TransmissionTimeoutMarginMics);
+
+    /// <summary>
+    /// Gets a value indicating whether a request may still be in progress although no packet has been exchanged for a while.
+    /// </summary>
+    internal bool MayHaveRequestInProgress
+        => this.IsServer || // A running request handler does not hold a transmission.
+        this is ClientConnection { BidirectionalConnection: not null } ||
+        this.SendTransmissionsCount > 0 ||
+        this.ReceiveTransmissionsCount > 0;
 
     internal bool CloseIfTransmissionHasTimedOut()
     {
@@ -173,17 +286,27 @@ public abstract class Connection : IDisposable
 
     // public ulong ConnectionId => BitConverter.ToUInt64(this.embryo.AsSpan(0)); // Assigned in the constructor.
 
+    /// <summary>
+    /// Gets a value shared only by both sides of this connection. <see cref="SignWithSalt{T}(T, SeedKey)"/> binds signatures to it.
+    /// </summary>
     public ulong EmbryoSalt => BitConverter.ToUInt64(this.embryo.AsSpan(8));
 
+    /// <summary>
+    /// Gets a secret shared only by both sides of this connection. Do not disclose it.
+    /// </summary>
     public ulong EmbryoSecret => BitConverter.ToUInt64(this.embryo.AsSpan(16));
 
     // public ulong EmbryoReserved => BitConverter.ToUInt64(this.embryo.AsSpan(24));
 
+    /// <summary>
+    /// Gets the encryption key of this connection. Do not disclose it.
+    /// </summary>
     public ReadOnlySpan<byte> EmbryoKey => this.embryo.AsSpan(32, Aegis256.KeySize); // embryo[32..]
 
     #endregion
 
     private SendTransmission.GoshujinClass sendTransmissions = new(); // using (this.sendTransmissions.LockObject.EnterScope())
+    private readonly Queue<TaskCompletionSource<SendTransmission?>> sendTransmissionWaiters = new(); // using (this.sendTransmissions.LockObject.EnterScope())
 
     // ReceiveTransmissionCode, using (this.receiveTransmissions.LockObject.EnterScope())
     private ReceiveTransmission.GoshujinClass receiveTransmissions = new();
@@ -208,6 +331,14 @@ public abstract class Connection : IDisposable
 
     #endregion
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="Connection"/> class. Applications use <see cref="NetTerminal.Connect(NetNode, ConnectMode, int, EndpointResolution)"/> instead.
+    /// </summary>
+    /// <param name="packetTerminal">The terminal for control packets.</param>
+    /// <param name="connectionTerminal">The terminal that manages connections.</param>
+    /// <param name="connectionId">The connection id.</param>
+    /// <param name="node">The connected node.</param>
+    /// <param name="endPoint">The endpoint of the connected node.</param>
     public Connection(PacketTerminal packetTerminal, ConnectionTerminal connectionTerminal, ulong connectionId, NetNode node, NetEndpoint endPoint)
     {
         this.NetBase = connectionTerminal.NetBase;
@@ -224,6 +355,10 @@ public abstract class Connection : IDisposable
         this.UpdateLastEventMics();
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="Connection"/> class. It becomes the opposite side of an existing connection.
+    /// </summary>
+    /// <param name="connection">The existing connection.</param>
     public Connection(Connection connection)
         : this(connection.PacketTerminal, connection.ConnectionTerminal, connection.ConnectionId, connection.DestinationNode, connection.DestinationEndpoint)
     {
@@ -257,6 +392,12 @@ public abstract class Connection : IDisposable
         this.OnStateChanged();
     }
 
+    /// <summary>
+    /// Signs a token so that it is valid on this connection only, which prevents another node from replaying it.
+    /// </summary>
+    /// <typeparam name="T">The type of the token, such as <see cref="AuthenticationToken"/> or <see cref="CertificateToken{T}"/>.</typeparam>
+    /// <param name="value">The token to sign. Its salt and signature are set.</param>
+    /// <param name="seedKey">The key that signs the token. It must be a signature key.</param>
     public void SignWithSalt<T>(T value, SeedKey seedKey)
         where T : ITinyhandSerializable<T>, ISignAndVerify
     {
@@ -264,6 +405,12 @@ public abstract class Connection : IDisposable
         seedKey.Sign(value);
     }
 
+    /// <summary>
+    /// Verifies the content and signature of a token, and that it was signed for this connection by <see cref="SignWithSalt{T}(T, SeedKey)"/>.
+    /// </summary>
+    /// <typeparam name="T">The type of the token.</typeparam>
+    /// <param name="value">The token to verify.</param>
+    /// <returns><see langword="true"/> if the token is valid. Compare its public key with the expected key in addition.</returns>
     public bool ValidateAndVerifyWithSalt<T>(T value)
         where T : ITinyhandSerializable<T>, ISignAndVerify
     {
@@ -276,8 +423,22 @@ public abstract class Connection : IDisposable
     internal void CloseInternal()
         => this.ConnectionTerminal.CloseInternal(this, true);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int GetTaichiTimeout(int taichi)
+    {// The interval stops growing at MaxRetransmissionBackoffMics unless the timeout itself is longer.
+        var timeout = this.RetransmissionTimeout;
+        return (int)Math.Min((long)timeout * taichi, Math.Max(timeout, NetConstants.MaxRetransmissionBackoffMics));
+    }
+
+    // Call this only for a gene that was sent once. The acknowledgement of a resent gene may belong to the earlier datagram,
+    // so it does not show that the retransmission timeout is long enough for the current round-trip time (Karn's algorithm).
     internal void ResetTaichi()
-        => Interlocked.Exchange(ref this.Taichi, 1);
+    {
+        if (Volatile.Read(ref this.Taichi) != 1)
+        {
+            Interlocked.Exchange(ref this.Taichi, 1);
+        }
+    }
 
     internal void DoubleTaichi()
     {
@@ -286,7 +447,25 @@ public abstract class Connection : IDisposable
         {
             current = Volatile.Read(ref this.Taichi);
         }
-        while (Interlocked.CompareExchange(ref this.Taichi, (int)Math.Min((long)current * 2, int.MaxValue), current) != current);
+        while (Interlocked.CompareExchange(ref this.Taichi, Math.Min(current * 2, MaxTaichi), current) != current);
+    }
+
+    internal int GetNextTaichi(int taichi)
+    {// Doubles the backoff of a single gene and raises the shared one to it. Doubling the shared one instead would multiply it by the number of requests in flight.
+        while (true)
+        {
+            var current = Volatile.Read(ref this.Taichi);
+            if (current < taichi)
+            {// The shared one was reset in the meantime. The path works, so the gene starts over.
+                return current;
+            }
+
+            var next = Math.Min(taichi * 2, MaxTaichi);
+            if (current >= next || Interlocked.CompareExchange(ref this.Taichi, next, current) == current)
+            {
+                return next;
+            }
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -350,22 +529,7 @@ public abstract class Connection : IDisposable
 
         using (this.sendTransmissions.LockObject.EnterScope())
         {
-            if (this.IsClosedOrDisposed ||
-                this.SendTransmissionsCount >= this.Agreement.MaxTransmissions)
-            {
-                return default;
-            }
-
-            uint transmissionId;
-            do
-            {
-                transmissionId = RandomVault.Default.NextUInt32();
-            }
-            while (transmissionId == 0 || this.sendTransmissions.TransmissionIdChain.ContainsKey(transmissionId));
-
-            var sendTransmission = new SendTransmission(this, transmissionId);
-            sendTransmission.Goshujin = this.sendTransmissions;
-            return sendTransmission;
+            return this.TryCreateSendTransmissionInternal();
         }
     }
 
@@ -396,52 +560,68 @@ public abstract class Connection : IDisposable
     }
 
     internal async ValueTask<SendTransmissionAndTimeout> TryCreateSendTransmission(TimeSpan timeout, CancellationToken cancellationToken)
-    {
-Retry:
+    {// Waits in order of arrival while all transmissions are in use. The transmission is null on timeout, cancellation, or closure.
         if (!this.IsActive || timeout < TimeSpan.Zero || cancellationToken.IsCancellationRequested)
         {
             return default;
         }
 
+        TaskCompletionSource<SendTransmission?> waiter;
         using (this.sendTransmissions.LockObject.EnterScope())
         {
-            if (this.IsClosedOrDisposed || cancellationToken.IsCancellationRequested)
+            if (this.IsClosedOrDisposed)
             {
                 return default;
             }
 
-            if (this.SendTransmissionsCount >= this.Agreement.MaxTransmissions)
+            if (this.TryCreateSendTransmissionInternal() is { } sendTransmission)
             {
-                goto Wait;
+                return new(sendTransmission, timeout);
             }
 
-            uint transmissionId;
-            do
-            {
-                transmissionId = RandomVault.Default.NextUInt32();
-            }
-            while (transmissionId == 0 || this.sendTransmissions.TransmissionIdChain.ContainsKey(transmissionId));
-
-            var sendTransmission = new SendTransmission(this, transmissionId);
-            sendTransmission.Goshujin = this.sendTransmissions;
-            return new(sendTransmission, timeout);
+            waiter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            this.sendTransmissionWaiters.Enqueue(waiter);
         }
 
-Wait:
-        try
+        var started = Stopwatch.GetTimestamp();
+        while (true)
         {
-            await Task.Delay(NetConstants.CreateTransmissionDelay, cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {// Report the cancellation through the result instead of an exception.
-            return default;
-        }
+            var interval = NetHelper.GetWaitInterval(started, timeout);
+            if (interval > TimeSpan.Zero)
+            {
+                await ((Task)waiter.Task).WaitAsync(interval, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
 
-        timeout -= NetConstants.CreateTransmissionDelay;
-        goto Retry;
+            using (this.sendTransmissions.LockObject.EnterScope())
+            {
+                this.AssignSendTransmissions(); // The agreement may have been updated to permit more transmissions.
+                if (!waiter.Task.IsCompleted)
+                {
+                    if (interval > TimeSpan.Zero && this.IsActive && !cancellationToken.IsCancellationRequested)
+                    {
+                        continue;
+                    }
+
+                    waiter.SetResult(default); // Abandon the place in the queue.
+                }
+            }
+
+            if (waiter.Task.Result is not { } assigned)
+            {
+                return default;
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                assigned.Dispose();
+                return default;
+            }
+
+            var remaining = timeout - Stopwatch.GetElapsedTime(started);
+            return new(assigned, remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero);
+        }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void CleanTransmission()
     {
         if (this.sendTransmissions.Count > 0)
@@ -451,6 +631,14 @@ Wait:
                 this.CleanSendTransmission();
             }
         }
+
+        if (this.receiveTransmissions.Count > 0)
+        {
+            using (this.receiveTransmissions.LockObject.EnterScope())
+            {
+                this.CleanReceiveTransmission();
+            }
+        }
     }
 
     internal void CleanSendTransmission()
@@ -458,9 +646,10 @@ Wait:
         // Release send transmissions that have elapsed a certain time since the last ack.
         // AckedListChain is ordered from the least recently acknowledged transmission (UpdateAckedNode moves it to the end).
         var currentMics = Mics.FastSystem;
+        var timeoutMics = this.MaxIdleTransmissionMics;
         while (this.sendTransmissions.AckedListChain.First is { } transmission)
         {
-            if (currentMics < transmission.AckedMics + NetConstants.TransmissionTimeoutMics)
+            if (currentMics < transmission.AckedMics + timeoutMics)
             {
                 break;
             }
@@ -468,9 +657,14 @@ Wait:
             transmission.DisposeTransmission();
             transmission.Goshujin = null; // Removes the transmission from every chain, including AckedListChain.
         }
+
+        this.AssignSendTransmissions();
     }
 
     internal void CleanReceiveTransmission()
+        => this.CleanReceiveTransmission(this.MaxIdleTransmissionMics, 0);
+
+    private void CleanReceiveTransmission(long timeoutMics, int maxRemaining)
     {// using (this.receiveTransmissions.LockObject.EnterScope())
         Debug.Assert(this.receiveTransmissions.Count == (this.receiveReceivedList.Count + this.receiveDisposedList.Count));
 
@@ -490,22 +684,29 @@ Wait:
         }
 
         // Release receive transmissions that have elapsed a certain time since the last data reception.
-        while (this.receiveReceivedList.First is { } node)
+        while (this.receiveReceivedList.Count > maxRemaining && this.receiveReceivedList.First is { } node)
         {
             var transmission = node.Value;
-            if (currentMics < transmission.ReceivedOrDisposedMics + NetConstants.TransmissionTimeoutMics)
+            if (currentMics < transmission.ReceivedOrDisposedMics + timeoutMics)
             {
                 break;
             }
 
-            node.List?.Remove(node);
-            transmission.DisposeTransmission();
+            if (!transmission.HasExpired(currentMics, timeoutMics))
+            {// Check it again after another timeout.
+                transmission.ReceivedOrDisposedMics = currentMics;
+                this.receiveReceivedList.MoveToLast(node);
+                continue;
+            }
+
+            this.receiveReceivedList.Remove(node);
+            transmission.DisposeTransmission(NetResult.Timeout);
             transmission.ReceivedOrDisposedNode = null;
             transmission.Goshujin = null;
         }
     }
 
-    internal ReceiveTransmission? TryCreateReceiveTransmission(uint transmissionId, TaskCompletionSource<NetResponse>? receivedTcs, IResponseChannelInternal? netUnion = default)
+    internal ReceiveTransmission? TryCreateReceiveTransmission(uint transmissionId, TaskCompletionSource<NetResponse>? receivedTcs, IResponseChannelInternal? netUnion = default, SendTransmission? requestStream = default)
     {
         transmissionId += this.ConnectionTerminal.ReceiveTransmissionGap;
 
@@ -523,7 +724,7 @@ Wait:
                 return default;
             }
 
-            receiveTransmission = new ReceiveTransmission(this, transmissionId, receivedTcs, netUnion);
+            receiveTransmission = new ReceiveTransmission(this, transmissionId, receivedTcs, netUnion) { RequestStream = requestStream, };
             receiveTransmission.ReceivedOrDisposedMics = Mics.FastSystem;
             receiveTransmission.ReceivedOrDisposedNode = this.receiveReceivedList.AddLast(receiveTransmission);
             receiveTransmission.Goshujin = this.receiveTransmissions;
@@ -585,6 +786,7 @@ Wait:
             if (transmission.Goshujin == this.sendTransmissions)
             {
                 transmission.Goshujin = null;
+                this.AssignSendTransmissions();
                 return true;
             }
             else
@@ -606,9 +808,8 @@ Wait:
                 {
                     if (node.List == this.receiveReceivedList)
                     {// ReceivedList -> DisposedList
-                        node.List.Remove(node);
-                        transmission.ReceivedOrDisposedNode = this.receiveDisposedList.AddLast(transmission);
-                        Debug.Assert(transmission.ReceivedOrDisposedNode.List != null);
+                        this.receiveReceivedList.Remove(node);
+                        this.receiveDisposedList.AddLast(node);
                     }
                     else
                     {// -> DisposedList
@@ -875,6 +1076,8 @@ Wait:
                     span = span.Slice(length);
                 }
             }
+
+            this.AssignSendTransmissions(); // Acknowledged transmissions have been removed.
         }
     }
 
@@ -964,6 +1167,8 @@ Wait:
                 {
                     return;
                 }
+
+                this.RefreshReceiveTransmission(transmission);
             }
             else
             {// Server side
@@ -976,8 +1181,12 @@ Wait:
 
                 // New transmission
                 if (this.receiveReceivedList.Count >= this.Agreement.MaxTransmissions)
-                {// Maximum number reached.
-                    return;
+                {// The client also limits its transmissions, so it has abandoned some of these. Release the ones that have been idle the longest.
+                    this.CleanReceiveTransmission(NetConstants.TransmissionTimeoutMics, (int)this.Agreement.MaxTransmissions - 1);
+                    if (this.receiveReceivedList.Count >= this.Agreement.MaxTransmissions)
+                    {// Maximum number reached.
+                        return;
+                    }
                 }
 
                 if (transmissionMode == 0 && totalGenes <= this.Agreement.MaxBlockGenes)
@@ -1058,13 +1267,7 @@ ProcessGene:
                 return;
             }
 
-            // ReceiveTransmissionsCode
-            if (transmission.ReceivedOrDisposedNode is { } node &&
-                node.List == this.receiveReceivedList)
-            {
-                transmission.ReceivedOrDisposedMics = Mics.FastSystem; // Received mics
-                this.receiveReceivedList.MoveToLast(node);
-            }
+            this.RefreshReceiveTransmission(transmission);
         }
 
         this.UpdateLastEventMics();
@@ -1096,13 +1299,9 @@ ProcessGene:
             // The sender knocks while the receive window is full, so the local reader may simply be slow. Keep the transmission and
             // the connection alive while the reader still consumes data, but not indefinitely: a reader that stopped must not hold them.
             if (transmission.Mode == NetTransmissionMode.Stream &&
-                Mics.FastSystem - transmission.LastReadMics < NetConstants.MaxStreamReadStallMics &&
-                transmission.ReceivedOrDisposedNode is { } node &&
-                node.List == this.receiveReceivedList)
+                Mics.FastSystem - transmission.LastReadMics < NetConstants.MaxStreamReadStallMics)
             {
-                transmission.ReceivedOrDisposedMics = Mics.FastSystem;
-                this.receiveReceivedList.MoveToLast(node);
-                refresh = true;
+                refresh = this.RefreshReceiveTransmission(transmission);
             }
         }
 
@@ -1111,14 +1310,18 @@ ProcessGene:
             this.UpdateLastEventMics();
         }
 
+        this.SendReceivePosition(transmission.TransmissionId, transmission.AdvertiseReceivePosition());
+    }
+
+    internal void SendReceivePosition(uint transmissionId, int maxReceivePosition)
+    {// KnockResponseFrameCode: sent in response to a knock, or when the stream reader has freed space.
         Span<byte> frame = stackalloc byte[KnockResponseFrame.Length];
         var span = frame;
         BitConverter.TryWriteBytes(span, (ushort)FrameType.KnockResponse);
         span = span.Slice(sizeof(ushort));
-        BitConverter.TryWriteBytes(span, transmission.TransmissionId);
+        BitConverter.TryWriteBytes(span, transmissionId);
         span = span.Slice(sizeof(uint));
-        BitConverter.TryWriteBytes(span, transmission.MaxReceivePosition);
-        span = span.Slice(sizeof(int));
+        BitConverter.TryWriteBytes(span, maxReceivePosition);
 
         this.SendPriorityFrame(frame);
     }
@@ -1267,6 +1470,7 @@ ProcessGene:
         this.ConnectionTerminal.CloseInternal(this, true);
     }
 
+    /// <inheritdoc/>
     public override string ToString()
     {
         var connectionString = "Connection";
@@ -1331,6 +1535,7 @@ ProcessGene:
             // Since it's within a lock statement, manually clear it.
             // Every chain must be cleared; otherwise the transmissions stay linked in AckedListChain.
             this.sendTransmissions.ClearChains();
+            this.AssignSendTransmissions(); // Also releases the requests waiting for a transmission.
         }
 
         using (this.receiveTransmissions.LockObject.EnterScope())
@@ -1374,6 +1579,7 @@ ProcessGene:
             // Since it's within a lock statement, manually clear it.
             // Every chain must be cleared; otherwise the transmissions stay linked in AckedListChain.
             this.sendTransmissions.ClearChains();
+            this.AssignSendTransmissions(); // Also releases the requests waiting for a transmission.
         }
     }
 
@@ -1390,8 +1596,8 @@ ProcessGene:
             {// ReceivedList -> DisposedList
                 var transmission = node.Value;
                 this.receiveReceivedList.Remove(node);
+                this.receiveDisposedList.AddLast(node);
                 transmission.ReceivedOrDisposedMics = currentMics;
-                transmission.ReceivedOrDisposedNode = this.receiveDisposedList.AddLast(transmission);
                 transmission.DisposeTransmission();
             }
         }
@@ -1410,6 +1616,60 @@ ProcessGene:
     {
     }
 
+    private SendTransmission? TryCreateSendTransmissionInternal()
+    {// using (this.sendTransmissions.LockObject.EnterScope())
+        if (this.IsClosedOrDisposed ||
+            this.SendTransmissionsCount >= this.Agreement.MaxTransmissions)
+        {
+            return default;
+        }
+
+        uint transmissionId;
+        do
+        {
+            transmissionId = RandomVault.Default.NextUInt32();
+        }
+        while (transmissionId == 0 || this.sendTransmissions.TransmissionIdChain.ContainsKey(transmissionId));
+
+        var sendTransmission = new SendTransmission(this, transmissionId);
+        sendTransmission.Goshujin = this.sendTransmissions;
+        return sendTransmission;
+    }
+
+    private void AssignSendTransmissions()
+    {// using (this.sendTransmissions.LockObject.EnterScope())
+        // Pass free transmissions to the waiting requests, or release the requests if the connection has been closed.
+        while (this.sendTransmissionWaiters.TryPeek(out var waiter))
+        {
+            if (!waiter.Task.IsCompleted)
+            {
+                var sendTransmission = this.TryCreateSendTransmissionInternal();
+                if (sendTransmission is null && !this.IsClosedOrDisposed)
+                {// All transmissions are in use.
+                    return;
+                }
+
+                waiter.SetResult(sendTransmission);
+            }
+
+            this.sendTransmissionWaiters.Dequeue();
+        }
+    }
+
+    private bool RefreshReceiveTransmission(ReceiveTransmission transmission)
+    {// using (this.receiveTransmissions.LockObject.EnterScope())
+        // ReceiveTransmissionsCode
+        if (transmission.ReceivedOrDisposedNode is { } node &&
+            node.List == this.receiveReceivedList)
+        {
+            transmission.ReceivedOrDisposedMics = Mics.FastSystem; // Received mics
+            this.receiveReceivedList.MoveToLast(node);
+            return true;
+        }
+
+        return false;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void CreateNonce(uint salt4, ulong nonce8, Span<byte> nonce)
     {
@@ -1425,6 +1685,5 @@ ProcessGene:
         MemoryMarshal.Write(s, this.ConnectionId);
         s = s.Slice(sizeof(ulong));
         MemoryMarshal.Write(s, this.EmbryoSecret);
-        s = s.Slice(sizeof(ulong));
     }
 }

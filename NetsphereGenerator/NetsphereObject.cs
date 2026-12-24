@@ -559,7 +559,7 @@ public class NetsphereObject : VisceralObjectBase<NetsphereObject>
                 {
                     using (var scopeDeserialize = ssb.ScopeBrace($"if (!Tinyhand.TinyhandSerializer.TryDeserialize<{method.ResultTypeArgumentName}>(response.Value.Memory.Span, out var result2))"))
                     {
-                        AppendReturn("NetResult.DeserializationFailed");
+                        AppendReturn("(NetResult)response.DataId is NetResult.Success or NetResult.Completed ? NetResult.DeserializationFailed : (NetResult)response.DataId"); // Keep the failure reported by the service.
                     }
 
                     ssb.AppendLine();
@@ -975,7 +975,13 @@ public class NetsphereObject : VisceralObjectBase<NetsphereObject>
         }
         else if (method.ReturnKind == ServiceMethod.PayloadKind.NetResultAndValue)
         {
-            using (var scopeSerialize = ssb.ScopeBrace($"if (NetHelper.TrySerialize(result.Value, out var owner2))"))
+            using (ssb.ScopeBrace("if (!result.IsValid)"))
+            {// Without a value, the client receives only the result.
+                this.Generate_ReturnRentMemory(ssb);
+                ssb.AppendLine("context.Result = result.Result;");
+            }
+
+            using (var scopeSerialize = ssb.ScopeBrace($"else if (NetHelper.TrySerialize(result.Value, out var owner2))"))
             {
                 this.Generate_ReturnRentMemory(ssb);
                 ssb.AppendLine("context.Result = result.Result;");

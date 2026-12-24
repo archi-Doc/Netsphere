@@ -1,5 +1,7 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
+using Microsoft.Extensions.DependencyInjection;
+
 namespace Netsphere;
 
 /// <summary>
@@ -17,6 +19,7 @@ public class ClockHand : TaskCore<ClockHand>
     private const int MillisecondsToWait = 20;
 
     private readonly IClockHandTarget broker;
+    private readonly ILogger? logger;
 
     private static async Task Process(ClockHand clockHand)
     {
@@ -31,20 +34,32 @@ public class ClockHand : TaskCore<ClockHand>
             }
 
             lastSeconds = currentSeconds;
-            clockHand.broker.OnEverySecond();
+            try
+            {
+                clockHand.broker.OnEverySecond();
 
-            var currentMinutes = currentSeconds / 60;
-            if (currentMinutes != lastMinutes)
-            {// Compare minute numbers instead of testing for second 0, which a stall or a clock correction can skip. A backward correction must not suppress ticks.
-                lastMinutes = currentMinutes;
-                clockHand.broker.OnEveryMinute();
+                var currentMinutes = currentSeconds / 60;
+                if (currentMinutes != lastMinutes)
+                {// Compare minute numbers instead of testing for second 0, which a stall or a clock correction can skip. A backward correction must not suppress ticks.
+                    lastMinutes = currentMinutes;
+                    clockHand.broker.OnEveryMinute();
+                }
+            }
+            catch (Exception ex)
+            {// A failed listener must not stop the clock for good.
+                clockHand.logger?.GetWriter(LogLevel.Error)?.Write(ex.ToString());
             }
         }
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ClockHand"/> class. The service provider creates it.
+    /// </summary>
+    /// <param name="unitContext">The unit context.</param>
     public ClockHand(UnitContext unitContext)
         : base(unitContext.ExecutionRoot, Process, ExecutionCoreOptions.DelayedStart)
     {
         this.broker = unitContext.Radio.GetChannel<IClockHandTarget>().GetBroker();
+        this.logger = unitContext.ServiceProvider.GetService<ILogger<ClockHand>>();
     }
 }

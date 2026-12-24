@@ -1,6 +1,5 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using Microsoft.Extensions.DependencyInjection;
 using Netsphere.Core;
 using Netsphere.Crypto;
 using Netsphere.Relay;
@@ -40,18 +39,41 @@ internal class ExampleConnectionContext : ServerConnectionContext
 }
 
 /// <summary>
-/// Manages services, authentication, and request dispatch for a server connection.
+/// Holds the enabled services, the service objects, and the authentication token of a server connection.
 /// </summary>
+/// <remarks>Get it from <see cref="ServerConnection.GetContext()"/>. Derive from this class to keep application data for each connection, and pass its factory to <see cref="NetUnit.Product.Run"/>.</remarks>
+/// <example>
+/// <code>
+/// // Allows the client to call another service after it has authenticated.
+/// var context = TransmissionContext.Current.ServerConnection.GetContext();
+/// if (context.AuthenticationToken is { } token &amp;&amp; token.PublicKey.Equals(administratorKey))
+/// {
+///     context.EnableNetService&lt;IAdministratorService&gt;();
+/// }
+/// </code>
+/// </example>
 public class ServerConnectionContext
 {
     #region FieldAndProperty
 
+    /// <summary>
+    /// Gets the provider that creates service objects.
+    /// </summary>
     public IServiceProvider ServiceProvider { get; }
 
+    /// <summary>
+    /// Gets the terminal that received the connection.
+    /// </summary>
     public NetTerminal NetTerminal { get; }
 
+    /// <summary>
+    /// Gets the connection of this context.
+    /// </summary>
     public ServerConnection ServerConnection { get; }
 
+    /// <summary>
+    /// Gets the verified authentication token of the client, or <see langword="null"/> if it has not authenticated.
+    /// </summary>
     public AuthenticationToken? AuthenticationToken => Volatile.Read(ref this.authenticationToken);
 
     private AuthenticationToken? authenticationToken;
@@ -63,6 +85,10 @@ public class ServerConnectionContext
 
     #endregion
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ServerConnectionContext"/> class. Derive from this class and set <see cref="NetUnit.NewServerConnectionContext"/> to keep application data for each connection.
+    /// </summary>
+    /// <param name="serverConnection">The connection. The services enabled in <see cref="NetTerminal.Services"/> at this time are enabled for it.</param>
     public ServerConnectionContext(ServerConnection serverConnection)
     {
         this.ServiceProvider = serverConnection.ConnectionTerminal.ServiceProvider;
@@ -82,6 +108,11 @@ public class ServerConnectionContext
 
     #region NetService
 
+    /// <summary>
+    /// Determines whether this connection may call a service.
+    /// </summary>
+    /// <typeparam name="TService">The service interface.</typeparam>
+    /// <returns><see langword="true"/> if the service is enabled.</returns>
     public bool IsNetServiceEnabled<TService>()
     {
         var serviceId = StaticNetService.GetServiceId<TService>();
@@ -99,6 +130,11 @@ public class ServerConnectionContext
         return false;
     }
 
+    /// <summary>
+    /// Allows this connection to call a service, for example after the client has authenticated.
+    /// </summary>
+    /// <typeparam name="TService">The service interface. It must be registered with <see cref="INetsphereUnitContext"/>.</typeparam>
+    /// <returns><see langword="true"/> if the service is enabled now or was already enabled; <see langword="false"/> if it is not registered.</returns>
     public bool EnableNetService<TService>()
     {
         if (!this.NetTerminal.Services.TryGetNetServiceInfo(typeof(TService), out var netServiceInfo))
@@ -126,6 +162,11 @@ public class ServerConnectionContext
         return true;
     }
 
+    /// <summary>
+    /// Prevents this connection from calling a service and releases its service object. Calls in progress continue.
+    /// </summary>
+    /// <typeparam name="TService">The service interface.</typeparam>
+    /// <returns><see langword="true"/> if the service was enabled.</returns>
     public bool DisableNetService<TService>()
     {
         var serviceId = StaticNetService.GetServiceId<TService>();
@@ -161,6 +202,11 @@ public class ServerConnectionContext
         return found;
     }
 
+    /// <summary>
+    /// Gets the service object of this connection, creating it if necessary.
+    /// </summary>
+    /// <typeparam name="TService">The service interface.</typeparam>
+    /// <returns>The object that also handles the calls of the client, or <see langword="null"/> if the service is not enabled.</returns>
     public TService? GetOrCreateNetService<TService>()
         where TService : class
     {
@@ -325,7 +371,7 @@ public class ServerConnectionContext
         }
         else if (transmissionContext.DataKind == 1)
         {// RPC
-            Task.Run(() => this.InvokeRPC(transmissionContext));
+            ThreadPool.UnsafeQueueUserWorkItem(static x => _ = x.ServerConnection.GetContext().InvokeRPC(x), transmissionContext, false);
             return;
         }
         else
@@ -362,6 +408,11 @@ public class ServerConnectionContext
                 else if (!transmissionContext.IsSent)
                 {
                     transmissionContext.CheckReceiveStream();
+                    if (transmissionContext.IsRequestMemory)
+                    {// A filter did not call the method. The request must not be sent back as the response.
+                        transmissionContext.Return();
+                    }
+
                     if (transmissionContext.RentMemory.IsEmpty)
                     {
                         transmissionContext.SendResultAndForget(transmissionContext.Result);
@@ -399,8 +450,9 @@ public class ServerConnectionContext
     private void SetAuthenticationToken(TransmissionContext transmissionContext)
     {
         if (!TinyhandSerializer.TryDeserialize<AuthenticationToken>(transmissionContext.RentMemory.Memory.Span, out var token))
-        {
+        {// Reply, so that the client does not wait until its timeout.
             transmissionContext.Return();
+            transmissionContext.SendResultAndForget(NetResult.InvalidData);
             return;
         }
 

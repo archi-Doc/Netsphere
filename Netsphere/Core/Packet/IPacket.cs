@@ -8,5 +8,8 @@ namespace Netsphere.Packet;
 /// <remarks>Packets must be Tinyhand-serializable, have a unique packet type, and fit within the datagram payload limit.</remarks>
 public interface IPacket
 {
+    /// <summary>
+    /// Gets the type written to the packet header.
+    /// </summary>
     static abstract PacketType PacketType { get; }
 }
