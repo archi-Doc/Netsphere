@@ -8,14 +8,11 @@ namespace Netsphere.Core;
 internal partial class ReceiveGene
 {// using (transmission.lockObject.EnterScope())
     [Link(Primary = true, Type = ChainType.SlidingList, Name = "DataPositionList")]
-    public ReceiveGene(ReceiveTransmission receiveTransmission)
+    public ReceiveGene()
     {
-        this.ReceiveTransmission = receiveTransmission;
     }
 
     #region FieldAndProperty
-
-    public ReceiveTransmission ReceiveTransmission { get; }
 
     public DataControl DataControl { get; private set; }
 

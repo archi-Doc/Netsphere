@@ -328,7 +328,7 @@ public class AuditRegressionTest
             var response = BytePool.Default.Rent(sizeof(uint) + sizeof(int)).AsMemory(0, sizeof(uint) + sizeof(int));
             BitConverter.TryWriteBytes(response.Span, sender.TransmissionId);
             BitConverter.TryWriteBytes(response.Span.Slice(sizeof(uint)), 2);
-            connection.ProcessReceive_KnockResponse(connection.DestinationEndpoint, response);
+            connection.ProcessReceive_KnockResponse(response);
             response.Return();
             Assert.True(sender.AckedMics > stale);
             Assert.True(connection.LastEventMics > stale);
@@ -344,7 +344,7 @@ public class AuditRegressionTest
         {
             var knock = BytePool.Default.Rent(sizeof(uint)).AsMemory(0, sizeof(uint));
             BitConverter.TryWriteBytes(knock.Span, transmissionId);
-            connection.ProcessReceive_Knock(connection.DestinationEndpoint, knock);
+            connection.ProcessReceive_Knock(knock);
             knock.Return();
         }
     }

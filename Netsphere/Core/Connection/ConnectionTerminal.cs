@@ -56,6 +56,8 @@ public class ConnectionTerminal
 
     internal uint ReceiveTransmissionGap { get; private set; }
 
+    internal int MaxUnauthenticatedServerConnections { get; set; } = 65_536; // Limits the memory. It must not be small, because reaching it rejects every new client.
+
     internal readonly Lock LockSend = new();
     internal UnorderedLinkedList<Connection> SendList = new(); // using (this.LockSend.EnterScope())
     internal UnorderedLinkedList<Connection> CongestedList = new(); // using (this.LockSend.EnterScope())
@@ -74,6 +76,7 @@ public class ConnectionTerminal
     private readonly ClientConnection.GoshujinClass clientConnections = new();
     private readonly ServerConnection.GoshujinClass serverConnections = new();
     private volatile bool terminating;
+    private int unauthenticatedServerConnections; // Server connections without an authenticated packet: counted by Clean(), plus those added since then.
     private int closingIncomingRelayedConnections;
     private int closingOutgoingRelayedConnections;
 
@@ -140,10 +143,16 @@ public class ConnectionTerminal
             servers = this.serverConnections.ToArray();
         }
 
+        var unauthenticated = 0;
         foreach (var serverConnection in servers)
         {
             if (!serverConnection.IsDisposed)
             {
+                if (!serverConnection.Authenticated)
+                {
+                    unauthenticated++;
+                }
+
                 if (GetCleanAction(serverConnection, systemCurrentMics, AdditionalServerMics) != CleanAction.None)
                 {
                     serverToChange.Add(serverConnection);
@@ -152,6 +161,8 @@ public class ConnectionTerminal
                 serverConnection.CleanTransmission();
             }
         }
+
+        Volatile.Write(ref this.unauthenticatedServerConnections, unauthenticated); // Counted again on every pass, so that the number cannot drift.
 
         using (this.serverConnections.LockObject.EnterScope())
         {
@@ -305,16 +316,33 @@ public class ConnectionTerminal
             if (mode == Connection.ConnectMode.ReuseIfAvailable ||
                 mode == Connection.ConnectMode.ReuseOnly)
             {// Attempts to reuse a connection that has already been connected or disconnected (but not yet disposed).
-                if (this.clientConnections.DestinationEndpointChain.TryGetValue(endPoint, out var connection))
+                // Several connections can have the same endpoint. Prefer one that is open.
+                ClientConnection? connection = default;
+                foreach (var x in this.clientConnections.DestinationEndpointChain.Enumerate(endPoint))
                 {
-                    if (connection.MinimumNumberOfRelays >= minimumNumberOfRelays &&
-                        connection.DestinationNode.PublicKey.Equals(node.PublicKey))
+                    if (x.IsReverse || // It belongs to a connection of the peer, and disposing it would close that connection.
+                        x.IsUnresponsive || // The peer may have lost the connection. Without a new handshake, every request would time out as long as the application keeps trying.
+                        x.MinimumNumberOfRelays < minimumNumberOfRelays ||
+                        !x.DestinationNode.PublicKey.Equals(node.PublicKey))
                     {
-                        Debug.Assert(!connection.IsDisposed);
-                        connection.IncrementOpenCount();
-                        connection.ChangeStateInternal(Connection.State.Open);
-                        return connection;
+                        continue;
                     }
+
+                    if (x.IsOpen)
+                    {
+                        connection = x;
+                        break;
+                    }
+
+                    connection ??= x;
+                }
+
+                if (connection is not null)
+                {
+                    Debug.Assert(!connection.IsDisposed);
+                    connection.IncrementOpenCount();
+                    connection.ChangeStateInternal(Connection.State.Open);
+                    return connection;
                 }
 
                 if (mode == Connection.ConnectMode.ReuseOnly)
@@ -340,7 +368,8 @@ public class ConnectionTerminal
             ownEndpoint.RelayId == 0 &&
             minimumNumberOfRelays == 0)
         {// Through relays, the server sees the relay's endpoint, which must not be recorded as this node's address.
-            this.netStats.ReportEndpoint(ownEndpoint.EndPoint);
+            // The response is not authenticated: an endpoint of another address family than the handshake would make this node use a network that it does not have.
+            this.netStats.ReportEndpoint(endPoint.EndPoint?.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6, ownEndpoint.EndPoint);
         }
 
         var newConnection = this.PrepareClientSide(node, endPoint, seedKey, node.PublicKey, packet, response);
@@ -511,6 +540,12 @@ public class ConnectionTerminal
 
     internal ClientConnection? PrepareClientSide(NetNode node, NetEndpoint endPoint, SeedKey clientSeedKey, EncryptionPublicKey serverPublicKey, ConnectPacket p, ConnectPacketResponse p2)
     {
+        if (!p2.Agreement.IsValid())
+        {// The server decides the agreement. Requests could not work with these values.
+            this.logger.GetWriter(LogLevel.Warning)?.Write($"Invalid agreement of {node.Address}: {p2.Agreement}");
+            return null;
+        }
+
         Span<byte> material = stackalloc byte[CryptoBox.SharedSecretSize];
         if (!clientSeedKey.TryDeriveKeyMaterial(serverPublicKey, material))
         {// The node's public key cannot be used for key agreement.
@@ -546,6 +581,11 @@ public class ConnectionTerminal
         if (relayNumber > 0)
         {
             expectedRelayKey ??= circuit.RelayKey;
+        }
+
+        if (Volatile.Read(ref this.unauthenticatedServerConnections) >= this.MaxUnauthenticatedServerConnections)
+        {// Anyone can send a connect packet, even with a forged address, and each of them creates a connection that is kept for a while.
+            return false;
         }
 
         var node = new NetNode(in endPoint, p.ClientPublicKey);
@@ -590,6 +630,7 @@ public class ConnectionTerminal
             if (accepted)
             {
                 connection.Goshujin = this.serverConnections;
+                Interlocked.Increment(ref this.unauthenticatedServerConnections);
             }
         }
 
@@ -735,7 +776,8 @@ public class ConnectionTerminal
                 var previousNode = currentNode.Previous;
 
                 var connection = currentNode.Value;
-                if (connection.CongestionControl is null ||
+                if (connection.IsClosedOrDisposed || // Its congestion control is not processed anymore.
+                    connection.CongestionControl is null ||
                     !connection.CongestionControl.IsCongested)
                 {// No congestion control or not congested
                     this.CongestedList.Remove(currentNode);
@@ -758,7 +800,6 @@ public class ConnectionTerminal
                 if (result == ProcessSendResult.Complete)
                 {// Delete the node if there is no transmission to send.
                     this.SendList.Remove(node);
-                    connection.SendNode = null;
                 }
                 else if (result == ProcessSendResult.Remaining)
                 {// If there are remaining packets, move it to the end.
@@ -773,7 +814,7 @@ public class ConnectionTerminal
         }
     }
 
-    internal void ProcessReceive(NetEndpoint endpoint, bool outgoingRelay, ushort packetUInt16, BytePool.RentedMemory toBeShared, long currentSystemMics)
+    internal void ProcessReceive(NetEndpoint endpoint, bool outgoingRelay, ushort packetUInt16, BytePool.RentedMemory toBeShared)
     {// Checked: toBeShared.Length
         // PacketHeaderCode
         var connectionId = BitConverter.ToUInt64(toBeShared.Span.Slice(RelayHeader.RelayIdLength + 6)); // ConnectionId
@@ -795,7 +836,7 @@ public class ConnectionTerminal
                 connection.DestinationEndpoint.Equals(endpoint))
             {// Outgoing circuits can carry requests for an existing bidirectional connection.
              // A closed connection is reopened by Connection.ProcessReceive() only after authentication.
-                connection.ProcessReceive(endpoint, toBeShared, currentSystemMics);
+                connection.ProcessReceive(toBeShared);
             }
         }
         else
@@ -809,7 +850,7 @@ public class ConnectionTerminal
             if (connection is not null &&
                 connection.DestinationEndpoint.Equals(endpoint))
             {
-                connection.ProcessReceive(endpoint, toBeShared, currentSystemMics);
+                connection.ProcessReceive(toBeShared);
             }
         }
     }
@@ -908,8 +949,12 @@ public class ConnectionTerminal
                 retentionMics = Math.Max(retentionMics, connection.MaxIdleTransmissionMics);
             }
 
-            if (connection.LastEventMics + retentionMics < systemCurrentMics)
-            {
+            if (systemCurrentMics - connection.LastEventMics > retentionMics)
+            {// Not a sum, because a very long retention would overflow and close the connection at once.
+                return CleanAction.Close;
+            }
+            else if (connection.IsClient && connection.IsForgottenByPeer)
+            {// Requests keep the connection open, but the peer cannot answer them anymore. Closed tells the application to connect again.
                 return CleanAction.Close;
             }
         }

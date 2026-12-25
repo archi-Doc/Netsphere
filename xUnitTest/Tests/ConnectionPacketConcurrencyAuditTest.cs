@@ -70,7 +70,7 @@ public class ConnectionPacketConcurrencyAuditTest
             BitConverter.TryWriteBytes(memory.Span.Slice(2), 42u);
             BitConverter.TryWriteBytes(memory.Span.Slice(6), (ushort)DataControl.Valid);
             BitConverter.TryWriteBytes(memory.Span.Slice(12), 2);
-            server.ProcessReceive_FirstGene(server.DestinationEndpoint, memory);
+            server.ProcessReceive_FirstGene(memory);
             Assert.Equal(0, server.ReceiveTransmissionsCount);
             Assert.Equal(1, memory.Owner!.ReferenceCount);
         }
@@ -115,7 +115,7 @@ public class ConnectionPacketConcurrencyAuditTest
         Assert.True(client.CreatePacket(frame, out var packet));
         try
         {
-            connections.ProcessReceive(server.DestinationEndpoint, true, (ushort)PacketType.Protected, packet, Mics.FastSystem);
+            connections.ProcessReceive(server.DestinationEndpoint, true, (ushort)PacketType.Protected, packet);
             Assert.Equal(!incoming, server.IsOpen);
         }
         finally

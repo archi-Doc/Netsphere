@@ -355,7 +355,4 @@ public readonly partial struct Identifier : IEquatable<Identifier>, IComparable<
     [UnscopedRef]
     public ReadOnlySpan<byte> AsSpan()
         => MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref Unsafe.AsRef(in this), 1));
-
-    internal Span<byte> UnsafeAsSpan()
-        => MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref Unsafe.AsRef(in this), 1));
 }

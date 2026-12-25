@@ -27,9 +27,9 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
     public static int MaxStringLength => SeedKeyHelper.MaxPrivateKeyLengthInBase64;
 
     /// <summary>
-    /// Gets a key without a seed.
+    /// Gets a key without a seed. Every call returns a new instance, because the deserializer writes into the instance that a member already holds, and would put a secret seed into a shared one.
     /// </summary>
-    public static SeedKey Invalid { get; } = new();
+    public static SeedKey Invalid => new();
 
     /// <summary>
     /// Gets the length of the text form.
@@ -296,6 +296,12 @@ public sealed partial class SeedKey : IEquatable<SeedKey>, IStringConvertible<Se
     private byte[]? signaturePublicKey; // Ed235519 32bytes
 
     #endregion
+
+    [TinyhandOnDeserializing]
+    private void OnDeserializing()
+    {// Tinyhand can deserialize into an existing instance. Reset it first: the cached key pair belongs to the former seed, and nil in the data would keep the former orientation.
+        this.Clear();
+    }
 
     [MemberNotNull(nameof(encryptionSecretKey), nameof(encryptionPublicKey), nameof(signatureSecretKey), nameof(signaturePublicKey))]
     private void PrepareKey()

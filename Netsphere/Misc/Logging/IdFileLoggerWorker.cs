@@ -8,6 +8,8 @@ namespace Netsphere.Logging;
 internal partial class IdFileLoggerWorker : TaskCore
 {
     private const int MaxFlush = 10_000;
+    private const int MaxPendingLength = 2 * 1024 * 1024; // Characters (4 MB) that a stream keeps while its file cannot be written.
+    private const int MaxIdleCapacity = 64 * 1024; // Characters. A larger buffer is released after it was written.
 
     [ValueLinkObject]
     private partial class Stream
@@ -23,20 +25,29 @@ internal partial class IdFileLoggerWorker : TaskCore
         public void Enqueue(IdFileLoggerWork work)
             => this.queue.Enqueue(work);
 
-        public async Task Flush()
+        public async Task Flush(bool terminate)
         {
-            if (this.queue.Count == 0)
+            if (this.queue.Count == 0 && this.pending.Length == 0)
             {
                 return;
             }
 
-            var sb = new StringBuilder();
+            var sb = this.pending; // It still holds the text of a failed write.
             while (this.queue.TryDequeue(out var work))
             {
-                this.worker.formatter.Format(sb, work.LogEvent);
+                try
+                {
+                    this.worker.formatter.Format(sb, work.LogEvent);
+                }
+                catch
+                {// An invalid format string. Complete the line with the message, so that neither this event nor the following ones are lost.
+                    sb.Append(work.LogEvent.Message);
+                }
+
                 sb.Append(Environment.NewLine);
             }
 
+            var written = false;
             try
             {
                 if (Path.GetDirectoryName(this.FilePath) is { } directory)
@@ -44,10 +55,24 @@ internal partial class IdFileLoggerWorker : TaskCore
                     Directory.CreateDirectory(directory);
                 }
 
-                await File.AppendAllTextAsync(this.FilePath, sb.ToString()).ConfigureAwait(false);
+                written = await PathHelper.TryAppendAllBytesAsync(this.FilePath, Encoding.UTF8.GetBytes(sb.ToString())).ConfigureAwait(false); // Restores the length of the file if the write fails halfway, so the text can be written again.
             }
             catch
             {
+            }
+
+            if (!written && !terminate && sb.Length <= MaxPendingLength)
+            {// The file is probably in use by another program. Keep the text for the next flush, unless the worker terminates or the text grows too large.
+                return;
+            }
+
+            if (sb.Capacity > MaxIdleCapacity)
+            {
+                this.pending = new();
+            }
+            else
+            {
+                sb.Clear();
             }
         }
 
@@ -69,6 +94,7 @@ internal partial class IdFileLoggerWorker : TaskCore
 
         private IdFileLoggerWorker worker;
         private Queue<IdFileLoggerWork> queue = new();
+        private StringBuilder pending = new();
     }
 
     public IdFileLoggerWorker(ExecutionGroup parent, ILogService logService, IdFileLoggerOptions options)
@@ -103,10 +129,10 @@ internal partial class IdFileLoggerWorker : TaskCore
         await worker.Sync().ConfigureAwait(false);
         while (await worker.TryDelay(1_000).ConfigureAwait(false))
         {
-            await worker.Flush(false).ConfigureAwait(false);
+            await worker.TryFlush().ConfigureAwait(false);
         }
 
-        await worker.Flush(false).ConfigureAwait(false);
+        await worker.TryFlush().ConfigureAwait(false);
     }
 
     public void Add(IdFileLoggerWork work)
@@ -164,7 +190,10 @@ internal partial class IdFileLoggerWorker : TaskCore
         try
         {
             var count = 0;
-            while (count < MaxFlush && this.queue.TryDequeue(out var work))
+
+            // On termination, write all events that are queued now, not only one batch. The number is fixed here, so that threads which keep logging cannot keep the flush alive.
+            var max = terminate ? Math.Max(this.queue.Count, MaxFlush) : MaxFlush;
+            while (count < max && this.queue.TryDequeue(out var work))
             {
                 count++;
 
@@ -182,22 +211,16 @@ internal partial class IdFileLoggerWorker : TaskCore
                 }
 
                 stream.Enqueue(work);
+
+                if (count % MaxFlush == 0 && count < max)
+                {// Write each full batch before the next one is taken, to limit the memory in use.
+                    await this.FlushStreams(terminate).ConfigureAwait(false);
+                }
             }
 
-            // Limit stream
-            this.LimitStream(this.options.MaxStreamCapacity);
+            await this.FlushStreams(terminate).ConfigureAwait(false);
 
-            // Flush
-            foreach (var x in this.goshujin)
-            {
-                await x.Flush().ConfigureAwait(false);
-            }
-
-            if (terminate)
-            {
-                this.RequestTermination();
-            }
-            else
+            if (!terminate)
             {// Limit log capacity
                 /*this.limitLogCount += count;
                 var now = DateTime.UtcNow;
@@ -216,6 +239,33 @@ internal partial class IdFileLoggerWorker : TaskCore
         finally
         {
             this.semaphore.Release();
+            if (terminate)
+            {// The worker must terminate even if the flush fails.
+                this.RequestTermination();
+            }
+        }
+    }
+
+    private async Task TryFlush()
+    {
+        try
+        {
+            await this.Flush(false).ConfigureAwait(false);
+        }
+        catch
+        {// A failed flush must not end the worker, because no later event would be written.
+        }
+    }
+
+    private async Task FlushStreams(bool terminate)
+    {
+        // Limit stream
+        this.LimitStream(this.options.MaxStreamCapacity);
+
+        // Flush
+        foreach (var x in this.goshujin)
+        {
+            await x.Flush(terminate).ConfigureAwait(false);
         }
     }
 

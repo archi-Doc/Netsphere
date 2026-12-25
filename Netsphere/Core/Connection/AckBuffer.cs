@@ -107,6 +107,42 @@ internal partial class AckBuffer
         }
     }
 
+    /// <summary>
+    /// Queues an acknowledgement without a gene for a transmission that the receiver has discarded.<br/>
+    /// It reports the receive position 0, which tells the sender to stop.
+    /// </summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="receiveTransmission">The discarded transmission.</param>
+    /// <returns><see langword="false"/> if an acknowledgement of the transmission is already waiting, which reports the same position.</returns>
+    public bool AckDiscarded(Connection connection, ReceiveTransmission receiveTransmission)
+    {
+        using (this.lockObject.EnterScope())
+        {
+            if (receiveTransmission.AckGene is not null)
+            {
+                return false;
+            }
+
+            var ackQueue = connection.AckQueue;
+            if (ackQueue is null)
+            {
+                this.freeAckQueue.TryDequeue(out ackQueue); // Reuse the queued queue.
+                ackQueue ??= new();
+
+                connection.AckMics = Mics.FastSystem + NetConstants.AckDelayMics;
+                connection.AckQueue = ackQueue;
+                this.connectionQueue.Enqueue(connection);
+            }
+
+            this.freeAckGene.TryDequeue(out var ackGene); // Reuse the queued queue.
+            ackGene ??= new();
+
+            receiveTransmission.AckGene = ackGene;
+            ackQueue.Enqueue(new(receiveTransmission, ackGene));
+            return true;
+        }
+    }
+
     public void ProcessSend(NetSender netSender)
     {
         Connection? connection = default;
@@ -246,6 +282,17 @@ NewPacket:
                     BitConverter.TryWriteBytes(numberOfPairsSpan, numberOfPairs);
                 }
 
+                if (span.Length >= AckFrame.Margin + (sizeof(int) * 2))
+                {// Repeat the ranges received out of order while this packet has room, since an earlier acknowledgement may have been lost. They are ascending and come last.
+                    var repeated = item.ReceiveTransmission.WriteReceivedRanges(span.Slice(0, span.Length - AckFrame.Margin));
+                    if (repeated > 0)
+                    {
+                        span = span.Slice(repeated * sizeof(int) * 2);
+                        numberOfPairs += (ushort)repeated;
+                        BitConverter.TryWriteBytes(numberOfPairsSpan, numberOfPairs);
+                    }
+                }
+
                 this.freeAckGene.Enqueue(ackGene);
             }
         }
@@ -255,7 +302,6 @@ NewPacket:
             Send(maxLength - span.Length);
         }
 
-        rentArray?.Return(); // Return the rent buffer.
         // ackQueue will be returned later for reuse.
 
         void Send(int spanLength)

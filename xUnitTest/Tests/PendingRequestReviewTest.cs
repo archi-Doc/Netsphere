@@ -494,7 +494,7 @@ public class PendingRequestReviewTest
         BitConverter.TryWriteBytes(packet.Span.Slice(2), transmissionId);
         BitConverter.TryWriteBytes(packet.Span.Slice(6), (ushort)DataControl.Valid);
         BitConverter.TryWriteBytes(packet.Span.Slice(12), 5); // TotalGene
-        connection.ProcessReceive_FirstGene(connection.DestinationEndpoint, packet);
+        connection.ProcessReceive_FirstGene(packet);
         packet.Return();
     }
 

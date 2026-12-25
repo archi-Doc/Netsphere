@@ -28,7 +28,6 @@ public sealed partial class NetStats
     /// <param name="nodeControl">The lists of known nodes.</param>
     public NetStats(ILogger<NetStats> logger, NetBase netBase, NodeControl nodeControl)
     {
-        this.logger = logger;
         this.netBase = netBase;
         this.NodeControl = nodeControl;
     }
@@ -120,7 +119,6 @@ public sealed partial class NetStats
     // public IPEndPoint Ipv6Loopback => this.ipv6Loopback ??= new(IPAddress.IPv6Loopback, (ushort)this.netBase.NetOptions.Port);
 
     private readonly Lock lockObject = new();
-    private readonly ILogger logger;
     private readonly NetBase netBase;
     private int ownNetNodeCount;
     private IPEndPoint? ipv4Loopback;
@@ -188,15 +186,16 @@ public sealed partial class NetStats
     /// <returns>The reachability.</returns>
     public NodeType GetOwnNodeType()
     {
-        if (this.OutboundPort.TryGet(out var port, out _))
+        if (this.OutboundPort.IsInconsistent &&
+            this.OutboundPort.Count >= (this.OutboundPort.TrustMinimum << 1))
+        {// Checked first: a port always has a provisional value. From twice the threshold, no port has half of the observations (it would be fixed). Below that, one differing report is enough to leave the port unfixed.
+            return NodeType.Symmetric;
+        }
+        else if (this.OutboundPort.TryGet(out var port, out _))
         {
             return (port == this.netBase.NetOptions.Port && this.netBase.IsPortNumberSpecified)
                 ? NodeType.Direct
                 : NodeType.Cone;
-        }
-        else if (this.OutboundPort.IsInconsistent)
-        {
-            return NodeType.Symmetric;
         }
 
         return NodeType.Unknown;
@@ -263,28 +262,29 @@ public sealed partial class NetStats
 
         this.OwnNodeType = this.GetOwnNodeType();
 
-        if (this.IsOpenNode)
-        {
-            this.PeerNetNode = this.OwnNetNode;
-        }
-
+        // Assigned on every pass, so that the node is cleared when this node is no longer open or the relay is gone.
+        var peerNetNode = this.IsOpenNode ? this.OwnNetNode : null;
         if (incomingCircuit.IsIncoming &&
             incomingCircuit.TryGetOutermostAddress(out var address))
         {
-            this.PeerNetNode = new(address, this.netBase.NodePublicKey);
+            peerNetNode = this.PeerNetNode is { } current && current.Address.Equals(address) && current.PublicKey.Equals(this.netBase.NodePublicKey)
+                ? current
+                : new(address, this.netBase.NodePublicKey);
         }
+
+        this.PeerNetNode = peerNetNode;
     }
 
     /// <summary>
     /// Reports the endpoint of this node as seen by another node, or its absence.
     /// </summary>
     /// <param name="isIpv6"><see langword="true"/> if the query used IPv6.</param>
-    /// <param name="endpoint">The endpoint, for example <see cref="Netsphere.Packet.PingPacketResponse.SourceEndpoint"/>, or <see langword="null"/> if the query failed. Endpoints that are not public are ignored.</param>
+    /// <param name="endpoint">The endpoint, for example <see cref="Netsphere.Packet.PingPacketResponse.SourceEndpoint"/>, or <see langword="null"/> if the query failed. Endpoints that are not public, or not of the family of the query, are ignored.</param>
     public void ReportEndpoint(bool isIpv6, IPEndPoint? endpoint)
     {
         if (endpoint is not null &&
-            !NetAddress.Validate(endpoint.Address))
-        {
+            (!NetAddress.Validate(endpoint.Address) || !IsEndpointOfFamily(endpoint, isIpv6)))
+        {// The other node chooses the endpoint. One of the other family must not be filed under the family of the query.
             return;
         }
 
@@ -301,7 +301,7 @@ public sealed partial class NetStats
     /// <summary>
     /// Reports the endpoint of this node as seen by another node.
     /// </summary>
-    /// <param name="endpoint">The endpoint, for example <see cref="Netsphere.Packet.PingPacketResponse.SourceEndpoint"/>. Endpoints that are not public are ignored.</param>
+    /// <param name="endpoint">The endpoint, for example <see cref="Netsphere.Packet.PingPacketResponse.SourceEndpoint"/>. Endpoints that are not public, and IPv4-mapped IPv6 addresses, are ignored.</param>
     public void ReportEndpoint(IPEndPoint endpoint)
     {
         if (!NetAddress.Validate(endpoint.Address))
@@ -309,11 +309,11 @@ public sealed partial class NetStats
             return;
         }
 
-        if (endpoint.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+        if (IsEndpointOfFamily(endpoint, true))
         {
             this.Ipv6Endpoint.Add(endpoint);
         }
-        else if (endpoint.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        else if (IsEndpointOfFamily(endpoint, false))
         {
             this.Ipv4Endpoint.Add(endpoint);
         }
@@ -327,6 +327,13 @@ public sealed partial class NetStats
     public void SetOwnNetNodeForTest(NetAddress address, EncryptionPublicKey publicKey)
     {
         this.OwnNetNode = new(address, publicKey);
+    }
+
+    private static bool IsEndpointOfFamily(IPEndPoint endpoint, bool isIpv6)
+    {// An IPv4-mapped address (::ffff:a.b.c.d) is validated as its IPv4 part, but it is not an observation of either family.
+        return isIpv6
+            ? endpoint.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && !endpoint.Address.IsIPv4MappedToIPv6
+            : endpoint.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork;
     }
 
     [TinyhandOnSerializing]
@@ -349,12 +356,14 @@ public sealed partial class NetStats
             this.OutboundPort.Add(this.lastOutboundPort);
         }
 
-        if (this.lastIpv4Endpoint is not null)
-        {
+        if (this.lastIpv4Endpoint is not null &&
+            IsEndpointOfFamily(this.lastIpv4Endpoint, false))
+        {// Data stored before the family was checked can hold an endpoint of the other family.
             this.Ipv4Endpoint.Add(this.lastIpv4Endpoint);
         }
 
-        if (this.lastIpv6Endpoint is not null)
+        if (this.lastIpv6Endpoint is not null &&
+            IsEndpointOfFamily(this.lastIpv6Endpoint, true))
         {
             this.Ipv6Endpoint.Add(this.lastIpv6Endpoint);
         }

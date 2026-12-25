@@ -144,7 +144,8 @@ public class NtpCorrectionReviewTest : IDisposable
         correction.LastCorrectedMics = 123;
         restored = TinyhandSerializer.DeserializeObject<NtpCorrection>(TinyhandSerializer.SerializeObject(correction))!;
         Assert.NotSame(correction, restored);
-        Assert.Equal(correction.GetTimeOffset(), restored.GetTimeOffset());
+        Assert.Equal(correction.GetTimeOffset().TimeoffsetCount, restored.GetTimeOffset().TimeoffsetCount);
+        Assert.InRange(restored.GetTimeOffset().MeanTimeoffset - correction.GetTimeOffset().MeanTimeoffset, -2, 2); // The offset is stored relative to the system clock and converted back, each in whole milliseconds.
         Assert.Equal(123, restored.LastCorrectedMics);
         Assert.Same(restored, Time.NtpCorrection);
     }

@@ -13,7 +13,8 @@ namespace Netsphere;
 /// </summary>
 /// <remarks>
 /// Get a connection from <see cref="NetTerminal.Connect"/>, which can return the same instance to several callers. Dispose it once for each successful call.<br/>
-/// Operations can overlap, up to <see cref="ConnectionAgreement.MaxTransmissions"/>. Further operations wait.
+/// Operations can overlap, up to <see cref="ConnectionAgreement.MaxTransmissions"/>. Further operations wait.<br/>
+/// A request returns <see cref="NetResult.Timeout"/> when the connected node neither acknowledges it nor sends a part of the response for <see cref="ConnectionAgreement.TransmissionTimeout"/>. Pass a cancellation token to limit the whole operation.
 /// </remarks>
 [ValueLinkObject(Isolation = IsolationLevel.Serializable, Restricted = true)]
 public sealed partial class ClientConnection : Connection, IClientConnectionInternal, IEquatable<ClientConnection>, IComparable<ClientConnection>
@@ -40,6 +41,11 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
     /// </summary>
     public CancellationToken CancellationToken => this.cts.Token;
 
+    /// <summary>
+    /// Gets a value indicating whether this is the opposite side of a connection that the peer has opened. It belongs to that connection, so it is not returned by <see cref="NetTerminal.Connect"/>.
+    /// </summary>
+    internal bool IsReverse { get; }
+
     private CancellationTokenSource cts = new();
 
     private int openCount;
@@ -60,7 +66,8 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
 
     internal ClientConnection(ServerConnection serverConnection)
         : base(serverConnection)
-    {
+    {// Bidirectional
+        this.IsReverse = true;
         this.context = this.NetBase.NewClientConnectionContext(this);
         this.BidirectionalConnection = serverConnection;
     }
@@ -164,17 +171,27 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
                 return result;
             }
 
-            try
-            {
-                result = await tcs.Task.WaitAsync(transmissionAndTimeout.Timeout, cancellationToken).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                return NetResult.Timeout;
-            }
-            catch
-            {
-                return NetResult.Canceled;
+            var startedMics = Mics.FastSystem;
+            var wait = transmissionAndTimeout.Timeout;
+            while (true)
+            {// The time limit applies while the peer is silent. While it acknowledges the block, the wait ends when no acknowledgement arrives for the timeout.
+                try
+                {
+                    result = await tcs.Task.WaitAsync(wait, cancellationToken).ConfigureAwait(false);
+                    break;
+                }
+                catch (TimeoutException)
+                {
+                    wait = ReceiveTransmission.GetIdleWait(startedMics, Volatile.Read(ref transmissionAndTimeout.Transmission.AckedMics), timeout);
+                    if (wait == TimeSpan.Zero)
+                    {
+                        return NetResult.Timeout;
+                    }
+                }
+                catch
+                {
+                    return NetResult.Canceled;
+                }
             }
 
             return result;
@@ -214,7 +231,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             }
 
             var tcs = new TaskCompletionSource<NetResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
-            using (var receiveTransmission = this.TryCreateReceiveTransmission(transmissionAndTimeout.Transmission.TransmissionId, tcs))
+            using (var receiveTransmission = this.TryCreateReceiveTransmission(transmissionAndTimeout.Transmission.TransmissionId, tcs, requestStream: transmissionAndTimeout.Transmission))
             {
                 if (receiveTransmission is null)
                 {
@@ -231,7 +248,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
 
                 try
                 {
-                    response = await receiveTransmission.Wait(tcs.Task, transmissionAndTimeout.Timeout, cancellationToken).ConfigureAwait(false);
+                    response = await receiveTransmission.Wait(tcs.Task, transmissionAndTimeout.Timeout, cancellationToken, timeout).ConfigureAwait(false);
                     if (response.IsFailure)
                     {
                         return new(response.Result);
@@ -498,7 +515,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             }
 
             var tcs = new TaskCompletionSource<NetResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
-            receiveTransmission = this.TryCreateReceiveTransmission(transmissionAndTimeout.Transmission.TransmissionId, tcs);
+            receiveTransmission = this.TryCreateReceiveTransmission(transmissionAndTimeout.Transmission.TransmissionId, tcs, requestStream: transmissionAndTimeout.Transmission);
             if (receiveTransmission is null)
             {
                 rentMemory.Return();
@@ -515,7 +532,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
 
             try
             {
-                response = await receiveTransmission.Wait(tcs.Task, transmissionAndTimeout.Timeout, cancellationToken).ConfigureAwait(false);
+                response = await receiveTransmission.Wait(tcs.Task, transmissionAndTimeout.Timeout, cancellationToken, timeout).ConfigureAwait(false);
                 if (response.IsFailure || !response.Received.IsEmpty)
                 {// Failure or not stream.
                     response.Return();
@@ -622,7 +639,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             }
 
             var tcs = new TaskCompletionSource<NetResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
-            using (var receiveTransmission = this.TryCreateReceiveTransmission(transmissionAndTimeout.Transmission.TransmissionId, tcs))
+            using (var receiveTransmission = this.TryCreateReceiveTransmission(transmissionAndTimeout.Transmission.TransmissionId, tcs, requestStream: transmissionAndTimeout.Transmission))
             {
                 if (receiveTransmission is null)
                 {
@@ -637,7 +654,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
 
                 try
                 {
-                    response = await receiveTransmission.Wait(tcs.Task, transmissionAndTimeout.Timeout, cancellationToken).ConfigureAwait(false);
+                    response = await receiveTransmission.Wait(tcs.Task, transmissionAndTimeout.Timeout, cancellationToken, timeout).ConfigureAwait(false);
                     if (response.IsFailure)
                     {
                         return new(response.Result, 0, default);
@@ -672,7 +689,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             return;
         }
 
-        var receiveTransmission = this.TryCreateReceiveTransmission(sendTransmission.TransmissionId, default, channel);
+        var receiveTransmission = this.TryCreateReceiveTransmission(sendTransmission.TransmissionId, default, channel, sendTransmission);
         if (receiveTransmission is null)
         {
             sendTransmission.Dispose();
@@ -706,7 +723,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             }
 
             var tcs = new TaskCompletionSource<NetResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
-            receiveTransmission = this.TryCreateReceiveTransmission(transmissionAndTimeout.Transmission.TransmissionId, tcs);
+            receiveTransmission = this.TryCreateReceiveTransmission(transmissionAndTimeout.Transmission.TransmissionId, tcs, requestStream: transmissionAndTimeout.Transmission);
             if (receiveTransmission is null)
             {
                 return (this.NoTransmissionResult(cancellationToken), default);
@@ -721,7 +738,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
 
             try
             {
-                response = await receiveTransmission.Wait(tcs.Task, transmissionAndTimeout.Timeout, cancellationToken).ConfigureAwait(false);
+                response = await receiveTransmission.Wait(tcs.Task, transmissionAndTimeout.Timeout, cancellationToken, timeout).ConfigureAwait(false);
                 if (response.IsFailure || !response.Received.IsEmpty)
                 {// Failure or not stream.
                     response.Return();

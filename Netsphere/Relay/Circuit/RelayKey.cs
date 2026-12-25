@@ -51,6 +51,25 @@ internal class RelayKey
 
     public ulong[] EmbryoSecretArray { get; } = [];
 
+    /// <summary>
+    /// Gets when a packet was last received through the circuit, or zero.
+    /// </summary>
+    public long LastReceivedMics => Volatile.Read(ref this.lastReceivedMics);
+
+    private long lastReceivedMics; // The receiving threads write it, and RelayCircuit.Clean() reads it.
+
+    /// <summary>
+    /// Records that the first relay has just delivered an authentic packet, which shows that the circuit is in use and alive.
+    /// </summary>
+    public void SetReceived()
+    {
+        var mics = Mics.FastSystem;
+        if (Volatile.Read(ref this.lastReceivedMics) != mics)
+        {// Written once per tick of the cached clock, not per packet: the senders read this object for every packet.
+            Volatile.Write(ref this.lastReceivedMics, mics);
+        }
+    }
+
     public bool TryDecrypt(NetEndpoint endpoint, ref BytePool.RentedMemory rentMemory, out NetAddress originalAddress, out int relayNumber)
     {
         relayNumber = 0;
@@ -97,6 +116,7 @@ internal class RelayKey
 
                 originalAddress = relayHeader.NetAddress;
                 relayNumber = i + 1;
+                this.SetReceived();
                 return true;
             }
         }

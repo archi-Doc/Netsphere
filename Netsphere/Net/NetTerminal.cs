@@ -460,7 +460,7 @@ public class NetTerminal : UnitBase, IUnitPreparable, IUnitExecutable
         else if (packetType < 511)
         {// Gene
             var outgoingRelay = relayNumber > 0 && !incomingRelay;
-            this.ConnectionTerminal.ProcessReceive(netEndpoint, outgoingRelay, packetType, rentMemory, currentSystemMics);
+            this.ConnectionTerminal.ProcessReceive(netEndpoint, outgoingRelay, packetType, rentMemory);
         }
     }
 

@@ -496,20 +496,16 @@ public class ConcurrencyRegressionTest
         }
 
         var probe = BytePool.Default.Rent(4).AsMemory(0, 4);
-        var items = (System.Collections.IEnumerable)typeof(PacketTerminal).GetField("items", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(terminal)!;
         try
         {
             BitConverter.TryWriteBytes(probe.Span, receiver.TransmissionId);
-            connection.ProcessReceive_Knock(connection.DestinationEndpoint, probe);
-            Assert.Equal(initialized ? 1 : 0, items.Cast<object>().Count());
+            connection.ProcessReceive_Knock(probe);
+            Assert.Equal(initialized ? 1 : 0, PacketTerminalAccess.GetPackets(terminal).Length);
         }
         finally
         {
             probe.Return();
-            foreach (var item in items.Cast<object>().ToArray())
-            {
-                item.GetType().GetMethod("Remove")!.Invoke(item, null);
-            }
+            terminal.Stop();
         }
     }
 

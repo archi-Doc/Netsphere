@@ -178,7 +178,7 @@ public class CoreReliabilityTest
             BitConverter.TryWriteBytes(memory.Span.Slice(2), uint.MaxValue);
             BitConverter.TryWriteBytes(memory.Span.Slice(6), (ushort)DataControl.Valid);
             BitConverter.TryWriteBytes(memory.Span.Slice(12), genes);
-            connection.ProcessReceive_FirstGene(default, memory);
+            connection.ProcessReceive_FirstGene(memory);
             Assert.Equal(NetTransmissionMode.Initial, transmission.Mode);
         }
         finally

@@ -17,6 +17,7 @@ public partial record ConnectionAgreement
     internal const ulong UpdateId = 0x54074a0294a59b25;
     internal const ulong BidirectionalId = 0x7432bf385bf192da;
     internal const ulong AuthenticationTokenId = 0xa0637663baed28e9;
+    internal static readonly TimeSpan MaxTransmissionTimeout = TimeSpan.FromDays(24); // Waits are limited to int.MaxValue milliseconds (24.8 days).
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ConnectionAgreement"/> class. It has the default values described by each property.
@@ -110,7 +111,7 @@ public partial record ConnectionAgreement
     public long MinimumConnectionRetentionMics { get; set; }
 
     /// <summary>
-    /// Gets or sets how long an operation waits for a transmission, an acknowledgement, or a response. The default is 4 seconds. It must be positive.
+    /// Gets or sets how long an operation waits for a transmission, an acknowledgement, or a response. The default is 4 seconds. It must be positive, and at most 24 days.
     /// </summary>
     /// <remarks>Increase it when a service method needs more time to respond. A request, response, or stream without any progress for the longer of 5 seconds and this value plus 1 second is released.</remarks>
     [Key(6)]
@@ -229,4 +230,15 @@ public partial record ConnectionAgreement
 
         return this.maxStreamLength >= maxStreamLength;
     }
+
+    /// <summary>
+    /// Determines whether a connection can work with these values.
+    /// </summary>
+    /// <returns><see langword="true"/> if requests are possible.</returns>
+    internal bool IsValid()
+        => this.MaxTransmissions > 0 &&
+        this.MaxBlockSize >= 0 &&
+        this.StreamBufferSize >= 0 &&
+        this.TransmissionTimeout > TimeSpan.Zero &&
+        this.TransmissionTimeout <= MaxTransmissionTimeout;
 }

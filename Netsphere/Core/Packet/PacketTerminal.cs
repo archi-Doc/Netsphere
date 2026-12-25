@@ -16,11 +16,11 @@ public sealed partial class PacketTerminal
     [ValueLinkObject(Isolation = IsolationLevel.Serializable)]
     private sealed partial class Item
     {
-        // ResponseTcs == null: WaitingToSend -> (Send) -> (Remove)
-        // ResponseTcs != null: WaitingToSend -> WaitingForResponse -> Complete or Resend
+        // A request of this node: WaitingToSend -> WaitingForResponse -> Complete or Resend
+        // Packets without a response do not need an item, see frames and replies.
         [Link(Type = ChainType.LinkedList, Name = "WaitingToSendList", AutoLink = true)]
         [Link(Type = ChainType.LinkedList, Name = "WaitingForResponseList", AutoLink = false)]
-        public Item(IPEndPoint endPoint, ulong packetId, BytePool.RentedMemory dataToBeMoved, TaskCompletionSource<NetResponse>? responseTcs, ushort? expectedResponseType = null, NetEndpoint? responseEndpoint = null)
+        public Item(IPEndPoint endPoint, ulong packetId, BytePool.RentedMemory dataToBeMoved, TaskCompletionSource<NetResponse> responseTcs, ushort expectedResponseType, NetEndpoint? responseEndpoint)
         {
             if (dataToBeMoved.Span.Length < PacketHeader.Length)
             {
@@ -42,15 +42,17 @@ public sealed partial class PacketTerminal
 
         public BytePool.RentedMemory MemoryOwner { get; private set; }
 
-        public ushort? ExpectedResponseType { get; }
+        public ushort ExpectedResponseType { get; }
 
         public NetEndpoint? ResponseEndpoint { get; }
 
-        public TaskCompletionSource<NetResponse>? ResponseTcs { get; }
+        public TaskCompletionSource<NetResponse> ResponseTcs { get; }
 
         public long SentMics { get; set; }
 
         public int ResentCount { get; set; }
+
+        public List<long>? EarlierSentMics { get; set; } // The send times of the attempts before the latest one, if each attempt has its own id (PacketId + attempt number).
 
         public void PreparePacketForRetry()
         {
@@ -70,6 +72,19 @@ public sealed partial class PacketTerminal
             this.MemoryOwner.Return();
             this.Goshujin = null;
         }
+    }
+
+    private readonly struct PendingConnect : IDisposable
+    {// Releases the place of a handshake in pendingConnects when its work ends.
+        public PendingConnect(PacketTerminal packetTerminal)
+        {
+            this.packetTerminal = packetTerminal;
+        }
+
+        public void Dispose()
+            => Interlocked.Decrement(ref this.packetTerminal.pendingConnects);
+
+        private readonly PacketTerminal packetTerminal;
     }
 
     /// <summary>
@@ -98,11 +113,19 @@ public sealed partial class PacketTerminal
     /// </summary>
     public int MaxResendCount { get; set; }
 
+    internal const int MaxQueuedReplies = 5_000; // Replies to other nodes that may wait for sending (about 200 ms of their share). Further replies are dropped like lost datagrams.
+    internal const int ReplyCapacityPerRound = NetConstants.SendCapacityPerRound / 2; // The rest of a round stays available for acknowledgements and connections.
+    internal static readonly int MaxPendingConnects = Math.Max(64, 16 * Environment.ProcessorCount); // Handshakes that may wait for the thread pool.
+
     private readonly NetBase netBase;
     private readonly NetTerminal netTerminal;
     private readonly ILogger logger;
-    private readonly Item.GoshujinClass items = new();
+    private readonly Item.GoshujinClass items = new(); // Requests of this node
+    private readonly Queue<NetSender.Item> frames = new(); // Frames of the connections (Ack, Close, Knock). Guarded by items.LockObject.
+    private readonly Queue<NetSender.Item> replies = new(); // Replies to the requests of other nodes. Guarded by items.LockObject.
     private bool stopped;
+    private int maxRetryIds; // An upper bound of the number of retry ids that a pending request has used. Guarded by items.LockObject.
+    private int pendingConnects; // Handshakes that wait for the thread pool or run on it.
 
     /// <summary>
     /// Creates a datagram from a packet, for example in the function set by <see cref="NetBase.SetRespondPacketFunc"/>.
@@ -120,7 +143,7 @@ public sealed partial class PacketTerminal
             packetId = RandomVault.Default.NextUInt64();
         }
 
-        var writer = TinyhandWriter.CreateFromBytePool();
+        var writer = new TinyhandWriter(PacketPool.Rent()); // A packet that can be sent fits into this buffer. The writer continues in other pooled memory if it does not.
 
         // PacketHeaderCode
         scoped Span<byte> header = stackalloc byte[PacketHeader.Length];
@@ -311,6 +334,22 @@ public sealed partial class PacketTerminal
     {
         using (this.items.LockObject.EnterScope())
         {
+            if (this.maxRetryIds != 0 && this.items.WaitingForResponseListChain.Count == 0)
+            {// No request waits for a response, so no response to an earlier attempt can match.
+                this.maxRetryIds = 0;
+            }
+
+            while (this.frames.Count > 0)
+            {
+                if (!netSender.CanSend)
+                {
+                    return;
+                }
+
+                var frame = this.frames.Dequeue();
+                netSender.Send_NotThreadSafe(frame.EndPoint, frame.MemoryOwner); // Moved
+            }
+
             while (this.items.WaitingToSendListChain.First is { } item)
             {// Waiting to send
                 if (!netSender.CanSend)
@@ -323,18 +362,11 @@ public sealed partial class PacketTerminal
                     // this.logger.GetWriter(LogLevel.Debug)?.Write($"{this.netTerminal.NetTerminalString} to {item.EndPoint.ToString()}, Send packet id:{item.PacketId}");
                 }
 
-                if (item.ResponseTcs is not null)
-                {// WaitingToSend -> WaitingForResponse
-                    netSender.Send_NotThreadSafe(item.EndPoint, item.MemoryOwner.IncrementAndShare());
-                    item.SentMics = Mics.FastSystem;
-                    this.items.WaitingToSendListChain.Remove(item);
-                    this.items.WaitingForResponseListChain.AddLast(item);
-                }
-                else
-                {// WaitingToSend -> Remove (without response)
-                    netSender.Send_NotThreadSafe(item.EndPoint, item.MemoryOwner.IncrementAndShare());
-                    item.Remove();
-                }
+                // WaitingToSend -> WaitingForResponse
+                netSender.Send_NotThreadSafe(item.EndPoint, item.MemoryOwner.IncrementAndShare());
+                item.SentMics = Mics.FastSystem;
+                this.items.WaitingToSendListChain.Remove(item);
+                this.items.WaitingForResponseListChain.AddLast(item);
             }
 
             while (this.items.WaitingForResponseListChain.First is { } item && (Mics.FastSystem - item.SentMics) > this.RetransmissionTimeoutMics)
@@ -347,7 +379,7 @@ public sealed partial class PacketTerminal
                 if (item.ResentCount >= this.MaxResendCount)
                 {// The maximum number of resend attempts reached.
                     item.Remove();
-                    item.ResponseTcs?.TrySetResult(new(NetResult.Timeout));
+                    item.ResponseTcs.TrySetResult(new(NetResult.Timeout));
                     continue;
                 }
 
@@ -358,8 +390,14 @@ public sealed partial class PacketTerminal
                     item.PreparePacketForRetry();
                     var span = item.MemoryOwner.Span;
                     // Reset packet id in order to improve the accuracy of RTT measurement.
-                    var newPacketId = RandomVault.Default.NextUInt64();
-                    item.PacketIdValue = newPacketId;
+                    // Each attempt uses the next id, and the item keeps the first one: a response to any attempt finds the item, and its id tells which attempt it answers.
+                    var earlierSentMics = item.EarlierSentMics ??= new(2);
+                    earlierSentMics.Add(item.SentMics);
+                    var newPacketId = item.PacketId + (ulong)earlierSentMics.Count;
+                    if (this.maxRetryIds < earlierSentMics.Count)
+                    {
+                        this.maxRetryIds = earlierSentMics.Count;
+                    }
 
                     BitConverter.TryWriteBytes(span.Slice(RelayHeader.RelayIdLength + 6), newPacketId);
                     BitConverter.TryWriteBytes(span.Slice(RelayHeader.RelayIdLength), (uint)XxHash3.Hash64(span.Slice(RelayHeader.RelayIdLength + 4)));
@@ -369,6 +407,12 @@ public sealed partial class PacketTerminal
                 item.SentMics = Mics.FastSystem;
                 item.ResentCount++;
                 this.items.WaitingForResponseListChain.AddLast(item);
+            }
+
+            // Replies to other nodes are sent last and use a part of the round only, so that a flood of requests cannot take the capacity of the acknowledgements and the connections.
+            for (var i = 0; i < ReplyCapacityPerRound && netSender.CanSend && this.replies.TryDequeue(out var reply); i++)
+            {
+                netSender.Send_NotThreadSafe(reply.EndPoint, reply.MemoryOwner); // Moved
             }
         }
     }
@@ -447,6 +491,11 @@ public sealed partial class PacketTerminal
             }
             else if (packetType == PacketType.Punch)
             {// PunchPacket
+                if (relayNumber != 0)
+                {// The response goes directly to the endpoint in the packet. It would reveal the address that the incoming circuit hides.
+                    return;
+                }
+
                 var netOptions = this.netBase.NetOptions;
                 if (netOptions.EnablePing)
                 {
@@ -535,16 +584,33 @@ public sealed partial class PacketTerminal
         else if (packetUInt16 < 256)
         {// Packet response types (128-255), Server -> Client (Response)
             Item? item;
+            var sentMics = 0L;
             using (this.items.LockObject.EnterScope())
             {
-                if (this.items.PacketIdChain.TryGetValue(packetId, out item))
-                {
-                    if (item.ResponseTcs is null || item.ExpectedResponseType != packetUInt16 ||
-                        (item.ResponseEndpoint is { } expectedEndpoint && !expectedEndpoint.Equals(endpoint)))
+                var attempt = 0;
+                if (!this.items.PacketIdChain.TryGetValue(packetId, out item))
+                {// The response may answer a retry, whose id is the id of the item plus the attempt number.
+                    for (attempt = 1; attempt <= this.maxRetryIds; attempt++)
                     {
+                        if (this.items.PacketIdChain.TryGetValue(packetId - (ulong)attempt, out item))
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                if (item is not null)
+                {
+                    var earlierSentMics = item.EarlierSentMics;
+                    if (item.ExpectedResponseType != packetUInt16 ||
+                        (item.ResponseEndpoint is { } expectedEndpoint && !expectedEndpoint.Equals(endpoint)) ||
+                        attempt > (earlierSentMics?.Count ?? 0))
+                    {// The last condition: no attempt has used this id.
                         return;
                     }
 
+                    // The round-trip time is measured from the attempt that the response answers.
+                    sentMics = earlierSentMics is not null && attempt < earlierSentMics.Count ? earlierSentMics[attempt] : item.SentMics;
                     item.Remove();
                 }
             }
@@ -556,14 +622,11 @@ public sealed partial class PacketTerminal
                     this.logger.GetWriter(LogLevel.Debug)?.Write($"{this.netTerminal.NetTerminalString} received {toBeShared.Span.Length} {packetType.ToString()}");
                 }
 
-                if (item.ResponseTcs is { } tcs)
+                var elapsedMics = currentSystemMics > sentMics ? (int)(currentSystemMics - sentMics) : 0;
+                var response = new NetResponse(NetResult.Success, 0, elapsedMics, toBeShared.IncrementAndShare());
+                if (!item.ResponseTcs.TrySetResult(response))
                 {
-                    var elapsedMics = currentSystemMics > item.SentMics ? (int)(currentSystemMics - item.SentMics) : 0;
-                    var response = new NetResponse(NetResult.Success, 0, elapsedMics, toBeShared.IncrementAndShare());
-                    if (!tcs.TrySetResult(response))
-                    {
-                        response.Return();
-                    }
+                    response.Return();
                 }
             }
         }
@@ -603,7 +666,6 @@ public sealed partial class PacketTerminal
             }
         }
 
-        var packetId = BitConverter.ToUInt64(dataToBeMoved.Span.Slice(RelayHeader.RelayIdLength + 6)); // PacketHeaderCode
         if (relayNumber == 0)
         {// No relay
             var span = dataToBeMoved.Span;
@@ -629,23 +691,11 @@ public sealed partial class PacketTerminal
             return NetResult.InvalidEndpoint;
         }
 
-        var item = new Item(endpoint.EndPoint, packetId, dataToBeMoved, default);
-        using (this.items.LockObject.EnterScope())
-        {
-            if (this.stopped)
-            {
-                item.MemoryOwner.Return();
-                return NetResult.Closed;
-            }
-
-            item.Goshujin = this.items;
-        }
-
-        return NetResult.Success;
+        return this.AddWithoutResponse(endpoint.EndPoint, dataToBeMoved, true);
     }
 
-    internal unsafe NetResult SendPacketWithoutRelay(NetEndpoint endpoint, BytePool.RentedMemory dataToBeMoved, TaskCompletionSource<NetResponse>? responseTcs)
-    {
+    internal unsafe NetResult SendPacketWithoutRelay(NetEndpoint endpoint, BytePool.RentedMemory dataToBeMoved, TaskCompletionSource<NetResponse>? responseTcs, bool isReply = true)
+    {// isReply: a packet without a response is a reply to another node, which is sent after everything else and may be dropped. The frames of a connection (Ack, Close, Knock) are not.
         var length = dataToBeMoved.Span.Length;
         if (length < PacketHeader.Length ||
             length > NetConstants.MaxPacketLength)
@@ -665,8 +715,12 @@ public sealed partial class PacketTerminal
         BitConverter.TryWriteBytes(span, (RelayId)0); // SourceRelayId
         span = span.Slice(sizeof(RelayId));
         BitConverter.TryWriteBytes(span, endpoint.RelayId); // DestinationRelayId
-        var packetId = BitConverter.ToUInt64(dataToBeMoved.Span.Slice(RelayHeader.RelayIdLength + 6)); // PacketId
+        if (responseTcs is null)
+        {
+            return this.AddWithoutResponse(endpoint.EndPoint, dataToBeMoved, isReply);
+        }
 
+        var packetId = BitConverter.ToUInt64(dataToBeMoved.Span.Slice(RelayHeader.RelayIdLength + 6)); // PacketId
         var expectedResponseType = (ushort)(BitConverter.ToUInt16(dataToBeMoved.Span.Slice(RelayHeader.RelayIdLength + sizeof(uint))) + 128);
         var item = new Item(endpoint.EndPoint, packetId, dataToBeMoved, responseTcs, expectedResponseType, endpoint);
         using (this.items.LockObject.EnterScope())
@@ -691,12 +745,14 @@ public sealed partial class PacketTerminal
             this.stopped = true;
             pending = this.items.ToArray();
             this.items.ClearAll();
+            NetSender.ReturnQueuedMemory(this.frames);
+            NetSender.ReturnQueuedMemory(this.replies);
         }
 
         foreach (var item in pending)
         {
             item.MemoryOwner.Return();
-            item.ResponseTcs?.TrySetResult(new(NetResult.Closed));
+            item.ResponseTcs.TrySetResult(new(NetResult.Closed));
         }
     }
 
@@ -782,6 +838,11 @@ public sealed partial class PacketTerminal
             return NetResult.InvalidEndpoint;
         }
 
+        if (responseTcs is null)
+        {
+            return this.AddWithoutResponse(endpoint.EndPoint, dataToBeMoved, false);
+        }
+
         item = new Item(endpoint.EndPoint, packetId, dataToBeMoved, responseTcs, expectedResponseType, relayNumber == 0 ? endpoint : null);
         using (this.items.LockObject.EnterScope())
         {
@@ -816,11 +877,47 @@ public sealed partial class PacketTerminal
         return NetResult.Success;
     }
 
+    private NetResult AddWithoutResponse(IPEndPoint endPoint, BytePool.RentedMemory dataToBeMoved, bool isReply)
+    {
+        NetResult result;
+        using (this.items.LockObject.EnterScope())
+        {
+            if (this.stopped)
+            {
+                result = NetResult.Closed;
+            }
+            else if (!isReply)
+            {
+                this.frames.Enqueue(new(endPoint, dataToBeMoved));
+                return NetResult.Success;
+            }
+            else if (this.replies.Count < MaxQueuedReplies)
+            {
+                this.replies.Enqueue(new(endPoint, dataToBeMoved));
+                return NetResult.Success;
+            }
+            else
+            {// Too many replies are waiting. The reply is dropped like a lost datagram, and the other node sends its request again.
+                result = NetResult.InvalidOperation;
+            }
+        }
+
+        dataToBeMoved.Return();
+        return result;
+    }
+
     private void QueueConnectResponse(NetEndpoint endpoint, ConnectPacket request, ulong packetId, bool incomingRelay, int relayNumber)
     {
         var relayKey = relayNumber > 0 ? (incomingRelay ? this.netTerminal.IncomingCircuit : this.netTerminal.OutgoingCircuit).RelayKey : null;
+        if (Interlocked.Increment(ref this.pendingConnects) > MaxPendingConnects)
+        {// The thread pool cannot keep up with the handshakes. The packet is dropped like a lost datagram, and the client sends it again.
+            Interlocked.Decrement(ref this.pendingConnects);
+            return;
+        }
+
         _ = Task.Run(() =>
         {
+            using var pendingConnect = new PendingConnect(this); // Also when the handshake is rejected or throws.
             var packet = new ConnectPacketResponse(this.netBase.DefaultAgreement, endpoint);
             if (!this.netTerminal.ConnectionTerminal.PrepareServerSide(endpoint, request, packet, relayNumber, relayKey, incomingRelay))
             {

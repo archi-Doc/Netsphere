@@ -457,13 +457,14 @@ if (stream is not null)
 
 - Dispose the connection **once for each successful `Connect`**, even if several calls returned the same instance. It is closed with the last reference. `Close()` does the same as `Dispose()`.
 - An idle connection is closed after 5 seconds (`MinimumConnectionRetentionMics`). `Connect` opens it again, so call `Connect` for each group of operations instead of keeping a connection for a long time.
+- `Connect` creates a new connection if the server has not sent anything for `TransmissionTimeout` although requests were sent to it, for example because it was restarted. A connection that you keep is closed later, when the server has certainly released it.
 - A closed connection returns `Closed` for every operation, and `connection.CancellationToken` is canceled.
 - A connection executes up to 4 requests and streams at the same time (`MaxTransmissions`). Further requests wait in the order of their calls, and return `NoTransmission` after `TransmissionTimeout`.
 - Call `unit.Terminate()` before the application ends. Afterwards `Connect` returns `null`.
 
 ### Timeouts and cancellation
 
-A request returns `Timeout` if the response does not arrive within `TransmissionTimeout` (4 seconds) after the request was delivered. If a service method needs more time, increase the value on the server before `Run`:
+A request returns `Timeout` if the server neither acknowledges it nor sends a part of the response for `TransmissionTimeout` (4 seconds). The transfer of a large block may therefore take longer; pass a `CancellationToken` to limit the whole request. The time starts when the request has been delivered, so if a service method needs more time, increase the value on the server before `Run`:
 
 ```csharp
 netUnit.NetBase.DefaultAgreement.TransmissionTimeout = TimeSpan.FromSeconds(30);
@@ -555,7 +556,7 @@ The server sends its `NetBase.DefaultAgreement` to each client, so it determines
 | `MaxBlockSize` | 4 MiB | Maximum size of the serialized arguments or result |
 | `MaxStreamLength` | 0 | Maximum length of a stream in bytes; `-1` removes the limit |
 | `StreamBufferSize` | 8 MiB | Data of a stream that can be in transit; a larger value helps on fast networks with a long delay |
-| `TransmissionTimeout` | 4 seconds | Maximum wait for an acknowledgment or a response; must be positive |
+| `TransmissionTimeout` | 4 seconds | Maximum wait for an acknowledgment or a response; must be positive, up to 24 days |
 | `MinimumConnectionRetentionMics` | 5 seconds | Time after which an idle connection is closed, in microseconds |
 | `EnableBidirectionalConnection` | `false` | Set when `ConnectBidirectionally` succeeded |
 

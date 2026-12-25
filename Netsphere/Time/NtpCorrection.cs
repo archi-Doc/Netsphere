@@ -20,6 +20,7 @@ public sealed partial class NtpCorrection
     private const int MaxRoundtripMilliseconds = 1000;
     private const int MaxAttempts = 3;
     private static readonly TimeSpan ReceiveTimeout = TimeSpan.FromSeconds(1);
+    private static Func<long>? fixedClockDivergenceForTest;
     private int port = 123;
     private string[] hostNames =
     {
@@ -79,8 +80,14 @@ public sealed partial class NtpCorrection
     [Key(2)]
     private int timeoffsetCount;
 
+    private long meanTimeoffset; // The time of the servers minus the fixed clock of this process, in milliseconds.
+
     [Key(3)]
-    private long meanTimeoffset;
+    private long StoredTimeoffset
+    {// The offset is measured against the fixed clock, which starts anew with each process. It is stored relative to the system clock, so that the next process can convert it to its own fixed clock.
+        get => this.timeoffsetCount == 0 ? 0 : this.meanTimeoffset + GetFixedClockDivergence();
+        set => this.meanTimeoffset = value - GetFixedClockDivergence();
+    }
 
     private bool setNtpCorrection;
 
@@ -108,6 +115,10 @@ public sealed partial class NtpCorrection
             if (this.timeoffsetCount > 0)
             {// A persisted correction is reported as valid (NtpMachine skips correction for an hour), so install it for the corrected clocks.
                 this.SetNtpCorrection();
+            }
+            else
+            {// No measurement: the stored value is not an offset.
+                this.meanTimeoffset = 0;
             }
         }
     }
@@ -190,7 +201,7 @@ Retry:
         }
 
         var offset = packet.TimeOffset;
-        LogUnit.SetTimestampOffset(offset);
+        LogUnit.SetTimestampOffset(ToSystemClockOffset(offset));
         using (this.lockObject.EnterScope())
         {
             if (this.timeoffsetCount <= 1)
@@ -277,10 +288,47 @@ Retry:
         }
     }
 
+    /// <summary>
+    /// Converts an offset of the fixed clock, as measured, to an offset of the system clock, as the logger uses it.
+    /// </summary>
+    /// <param name="offset">The time of the servers minus the fixed clock.</param>
+    /// <returns>The time of the servers minus the system clock.</returns>
+    internal static TimeSpan ToSystemClockOffset(TimeSpan offset)
+        => offset + TimeSpan.FromMilliseconds(GetFixedClockDivergence());
+
+    internal static void SetFixedClockDivergenceForTest(Func<long>? getMilliseconds)
+        => fixedClockDivergenceForTest = getMilliseconds;
+
     internal void SetHostnamesForTest(string[] hostNames, int port)
     {
         this.hostNames = hostNames;
         this.port = port;
+    }
+
+    /// <summary>
+    /// Determines whether the last correction is still in use, that is, measured less than an hour ago.
+    /// </summary>
+    /// <param name="utcNowMics">The current time in microseconds (UTC).</param>
+    /// <param name="remainingMics">The time in microseconds until the next correction.</param>
+    /// <returns><see langword="true"/> if the next correction can wait.</returns>
+    internal bool TryGetTimeUntilNextCorrection(long utcNowMics, out long remainingMics)
+    {// LastCorrectedMics is also set by an attempt in which every server failed. Without a measurement there is no correction to keep.
+        var dif = utcNowMics - this.LastCorrectedMics;
+        if (dif > 0 && dif < Mics.FromHours(1) && this.timeoffsetCount > 0)
+        {
+            remainingMics = Mics.FromHours(1) - dif;
+            return true;
+        }
+
+        remainingMics = 0;
+        return false;
+    }
+
+    private static long GetFixedClockDivergence()
+    {// The fixed clock minus the system clock, in milliseconds. They differ after the system clock was set, or after a long uptime.
+        return fixedClockDivergenceForTest is { } getMilliseconds
+            ? getMilliseconds()
+            : (long)(Time.GetFixedUtcNow() - Time.GetUtcNow()).TotalMilliseconds;
     }
 
     private async Task<NtpPacket?> ExchangePacket(CancellationToken cancellationToken)
