@@ -67,6 +67,8 @@ internal partial class RelayExchange
 
     internal byte[] OuterKeyAndNonce { get; set; } = [];
 
+    private uint salt = RandomVault.Default.NextUInt32(); // using (RelayAgent.items.LockObject.EnterScope()), a counter with a random start.
+
     #endregion
 
     public bool DecrementAndCheck()
@@ -85,6 +87,16 @@ internal partial class RelayExchange
 
     public override string ToString()
         => $"RelayExchange {this.ServerConnection.DestinationEndpoint.ToString()} Inner {this.InnerRelayId} -> Outer {this.OuterRelayId}";
+
+    /// <summary>
+    /// Gets the salt of the next packet that this relay wraps for the owner of the exchange.<br/>
+    /// The salts of an exchange follow each other and have the highest bit set, so they repeat neither among themselves nor with those of the owner, who uses the same keys (see <see cref="RelaySalt"/>).
+    /// </summary>
+    /// <returns>The salt.</returns>
+    internal uint NewSalt()
+    {// using (RelayAgent.items.LockObject.EnterScope())
+        return (this.salt++ & RelaySalt.ValueMask) | RelaySalt.RelayBit;
+    }
 
     internal void Remove()
     {// using (RelayAgent.items.LockObject.EnterScope())

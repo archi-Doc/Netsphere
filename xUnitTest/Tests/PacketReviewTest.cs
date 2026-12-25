@@ -65,6 +65,7 @@ public class PacketReviewTest
         try
         {
             Assert.Equal(NetResult.Timeout, (await this.Send<PunchPacket, PunchPacketResponse>(new(default, destination))).Result);
+            this.Terminal.PacketTerminal.RetransmissionTimeoutMics = 1_000_000; // This request is answered, so it may take longer.
             Assert.Equal(NetResult.Success, (await this.Send<PingPacket, PingPacketResponse>(new("local"))).Result);
         }
         finally

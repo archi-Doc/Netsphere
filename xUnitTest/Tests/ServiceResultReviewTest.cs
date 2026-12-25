@@ -77,9 +77,13 @@ public class ServiceResultReviewTest
         service.GetByChannel(x, ref channel);
         Assert.Equal((NetResult.NotAuthenticated, 0), await completion.Task.WaitAsync(TimeSpan.FromSeconds(5), TestToken));
 
-        var upload = await service.Upload(x, 10);
-        Assert.NotNull(upload);
-        Assert.Equal(NetResult.NotAuthenticated, await upload.Complete(TestToken));
+        foreach (var delay in new[] { 0, 100, })
+        {// The client can also learn of the rejection before it completes the stream.
+            var upload = await service.Upload(x, 10);
+            Assert.NotNull(upload);
+            await Task.Delay(delay, TestToken);
+            Assert.Equal(NetResult.NotAuthenticated, await upload.Complete(TestToken));
+        }
 
         Assert.Equal(executed, RejectedReviewService.Executed);
     }

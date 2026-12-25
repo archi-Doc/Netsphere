@@ -2,6 +2,7 @@
 
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
+using Netsphere.Crypto;
 using Tinyhand.IO;
 
 namespace Netsphere.Stats;
@@ -185,7 +186,8 @@ public sealed partial class NodeControl
     /// <summary>
     /// Maintains the lifeline nodes by adding online nodes to the lifeline and removing offline lifeline nodes if there are sufficient lifeline nodes.
     /// </summary>
-    /// <param name="ownNode">The local node to exclude from the lifeline list, or null.</param>
+    /// <param name="ownNode">The local node to exclude from the lifeline list, or null. It is added to the active nodes with its own key.</param>
+    /// <remarks>This node is recognized by its public key as well (the key of <paramref name="ownNode"/> and <see cref="NetBase.NodePublicKey"/>), because its address can change: a node with such a key does not become a lifeline node, and a lifeline node with such a key is removed.</remarks>
     public void MaintainLifelineNode(NetNode? ownNode)
     {
         using (this.lifelineNodes.LockObject.EnterScope())
@@ -195,13 +197,37 @@ public sealed partial class NodeControl
                 // Own -> Active
                 if (ownNode is not null &&
                     ownNode.Address.IsValidIpv4AndIpv6 &&
-                    ownNode.PublicKey.IsValid &&
-                    !this.activeNodes.AddressChain.ContainsKey(ownNode.Address) &&
-                    this.CanAddActiveNode)
+                    ownNode.PublicKey.IsValid)
                 {
-                    var item = new ActiveNode(ownNode);
-                    item.ConnectionSucceeded();
-                    item.Goshujin = this.activeNodes;
+                    if (this.activeNodes.AddressChain.TryGetValue(ownNode.Address, out var existing) &&
+                        !existing.PublicKey.Equals(ownNode.PublicKey))
+                    {// Another key is stored for the address of this node (an entry from another node can hold it). Nodes that receive it from this node cannot connect.
+                        existing.Goshujin = default;
+                        existing = default;
+                    }
+
+                    if (existing is null &&
+                        this.CanAddActiveNode)
+                    {
+                        var item = new ActiveNode(ownNode);
+                        item.ConnectionSucceeded();
+                        item.Goshujin = this.activeNodes;
+                    }
+                }
+
+                // Lifeline with the key of this node -> Remove
+                TemporaryList<LifelineNode> ownList = default;
+                foreach (var x in this.lifelineNodes)
+                {// Data stored by an earlier version can contain this node with a previous address, and a check of it never fails while it reaches this node itself.
+                    if (this.IsOwnKey(ownNode, x.PublicKey))
+                    {
+                        ownList.Add(x);
+                    }
+                }
+
+                foreach (var x in ownList)
+                {
+                    x.Goshujin = default;
                 }
 
                 // Active -> Lifeline
@@ -220,6 +246,11 @@ public sealed partial class NodeControl
                     if (!x.Address.IsValidIpv4AndIpv6 ||
                         ownNode?.Address.Equals(x.Address) == true)
                     {// Non-dual address or own address
+                        continue;
+                    }
+
+                    if (this.IsOwnKey(ownNode, x.PublicKey))
+                    {// This node with another address: the address changes (a renewed IPv6 address, or one family is not reported for a while), and the entry of the previous address stays active.
                         continue;
                     }
 
@@ -474,6 +505,7 @@ public sealed partial class NodeControl
     /// Adds the nodes received from another node to the active nodes. Nodes that are not valid are ignored.
     /// </summary>
     /// <param name="span">The data created by <see cref="GetActiveNodes()"/>.</param>
+    /// <remarks>A more recent entry replaces the entry of the same address. The entry of this node itself (<see cref="NetBase.NodePublicKey"/>) is the exception: it keeps its key.</remarks>
     public void ProcessGetActiveNodes(ReadOnlySpan<byte> span)
     {
         if (span.Length == 0)
@@ -482,6 +514,7 @@ public sealed partial class NodeControl
         }
 
         var reader = new TinyhandReader(span);
+        var ownPublicKey = this.netBase.NodePublicKey; // Not valid until the unit has prepared the key.
         using (this.activeNodes.LockObject.EnterScope())
         {
             try
@@ -499,6 +532,13 @@ public sealed partial class NodeControl
 
                     if (this.activeNodes.AddressChain.TryGetValue(node.Address, out var item))
                     {// Exists
+                        if (ownPublicKey.IsValid &&
+                            item.PublicKey.Equals(ownPublicKey) &&
+                            !node.PublicKey.Equals(ownPublicKey))
+                        {// The entry of this node itself (MaintainLifelineNode() adds it). No other node knows its key better, and this node would send the other key for its own address.
+                            continue;
+                        }
+
                         if (item.LastConnectedMics < node.LastConnectedMics)
                         {// Replace
                             node.IsVerified = item.IsVerified && item.PublicKey.Equals(node.PublicKey); // The same node stays verified. With another key, it is a node that this node has not connected to.
@@ -742,8 +782,25 @@ public sealed partial class NodeControl
             this.lifelineNodes.UncheckedListChain.AddFirst(x);
         }
 
+        foreach (var x in this.lifelineNodes)
+        {
+            if (!x.UncheckedListLink.IsLinked &&
+                !x.OnlineLinkLink.IsLinked &&
+                !x.OfflineLinkLink.IsLinked)
+            {// In no list -> Unchecked. The node was taken for a check when the data was stored, and the result was not reported. Nothing else would return it or remove it.
+                this.lifelineNodes.UncheckedListChain.AddFirst(x);
+            }
+        }
+
         this.ValidateInternal();
         this.TrimInternal(true, true);
+    }
+
+    private bool IsOwnKey(NetNode? ownNode, EncryptionPublicKey publicKey)
+    {// This node has the key of the NetBase, and the key of the node that the caller specified. A key that is not valid is not compared: the key of the NetBase is not set before the unit is prepared, and it would match every node without a key.
+        var nodePublicKey = this.netBase.NodePublicKey;
+        return (nodePublicKey.IsValid && publicKey.Equals(nodePublicKey)) ||
+            (ownNode is not null && ownNode.PublicKey.IsValid && publicKey.Equals(ownNode.PublicKey));
     }
 
     private void TrimInternal(bool trimLifeline, bool trimActive)
@@ -770,8 +827,7 @@ public sealed partial class NodeControl
             TemporaryList<ActiveNode> deleteList = default;
             foreach (var x in this.activeNodes)
             {
-                if (!range.IsWithin(x.LastConnectedMics) &&
-                    x.Goshujin is { } g)
+                if (!range.IsWithin(x.LastConnectedMics))
                 {
                     deleteList.Add(x);
                 }

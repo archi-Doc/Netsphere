@@ -41,7 +41,11 @@ internal class ExampleConnectionContext : ServerConnectionContext
 /// <summary>
 /// Holds the enabled services, the service objects, and the authentication token of a server connection.
 /// </summary>
-/// <remarks>Get it from <see cref="ServerConnection.GetContext()"/>. Derive from this class to keep application data for each connection, and pass its factory to <see cref="NetUnit.Product.Run"/>.</remarks>
+/// <remarks>
+/// Get it from <see cref="ServerConnection.GetContext()"/>. Derive from this class to keep application data for each connection, and pass its factory to <see cref="NetUnit.Product.Run"/>.<br/>
+/// The transport does not detect a datagram that is repeated or sent back to its sender (see <see cref="Connection"/>): once the server has forgotten the id of a request, a copy of the request can be executed again with the services and the authentication token of this context. Methods that change state should be idempotent or carry their own nonce.<br/>
+/// On a bidirectional connection, do not enable a service that this node itself calls on that connection, for example in the context of the opposite side (<see cref="ClientConnection.PrepareBidirectionalConnection"/>).
+/// </remarks>
 /// <example>
 /// <code>
 /// // Allows the client to call another service after it has authenticated.

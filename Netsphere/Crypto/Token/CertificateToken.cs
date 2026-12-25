@@ -26,7 +26,7 @@ public partial class CertificateToken<T> : ISignAndVerify, IEquatable<Certificat
     /// </summary>
     /// <param name="target">The data to sign.</param>
     /// <param name="seedKey">The secret key of the signer.</param>
-    /// <param name="connection">The connection. The token is not valid on other connections.</param>
+    /// <param name="connection">The connection that sends the token. The token is not valid on other connections, and not in the other direction of a bidirectional connection.</param>
     /// <returns>The signed token.</returns>
     public static CertificateToken<T> CreateAndSign(T target, SeedKey seedKey, Connection connection)
     {

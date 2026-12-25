@@ -33,7 +33,7 @@ public enum RelayResult : byte
     InvalidEndpoint,
 
     /// <summary>
-    /// The circuit already contains the endpoint.
+    /// The relay node has already provided a relay for the connection of the request.
     /// </summary>
     DuplicateEndpoint,
 

@@ -286,6 +286,10 @@ public class ConnectionOperationReviewTest
         var node = Alternative.NetNode.ToString();
         using var seedKey = SeedKey.NewSignature();
         var key = seedKey.UnsafeToString();
+
+        // The helper reuses a connection, and an open one is preferred. Without it, a connection that another test closed a moment ago would be opened again:
+        // the server side of such a connection may have been created while the service was disabled, or its agreement may have been extended.
+        using var open = await this.Connect();
         var (connection, service) = await NetHelper.TryGetStreamService<IOperationReviewService>(terminal, node, key, Length);
         Assert.NotNull(connection);
         Assert.NotNull(service);
@@ -320,7 +324,7 @@ public class ConnectionOperationReviewTest
         Assert.Equal(Alternative.NetNode, await NetHelper.TryGetNetNode(terminal, Alternative.NetAddress.ToString()));
         Assert.Null(await NetHelper.TryGetNetNode(terminal, "invalid"));
 
-        using var connection = await terminal.UnsafeConnect(Alternative.NetAddress);
+        using var connection = await terminal.UnsafeConnect(Alternative.NetAddress, Connection.ConnectMode.NoReuse); // A connection that another test has just closed may lack the service.
         Assert.NotNull(connection);
         Assert.Equal(3, (await connection.GetService<IOperationReviewService>().Add(1, 2)).Value);
     }

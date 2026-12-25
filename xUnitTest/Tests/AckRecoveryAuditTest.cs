@@ -21,6 +21,7 @@ namespace xUnitTest.NetsphereTest;
 public class AckRecoveryAuditTest
 {
     private const ulong SlowBlockId = 0x41636B5265636F76;
+    private const ulong PausingStreamId = 0x41636B5265636F77;
 
     private readonly NetFixture fixture;
 
@@ -202,10 +203,11 @@ public class AckRecoveryAuditTest
             }
 
             transmission.ProcessReceive_AckBlock(transmission.GeneSerialMax, transmission.GeneSerialMax, Span<byte>.Empty, 0);
+            var late = (int)(Mics.GetSystem() - now); // A pause of the test lengthens every wait.
             Assert.True(transmission.IsDisposed);
 
             // The estimate follows the latest genes of the frame, and the timeout still covers the first one.
-            Assert.InRange(connection.SmoothedRtt, 45_000, 58_000);
+            Assert.InRange(connection.SmoothedRtt, 45_000, 58_000 + late);
             Assert.True(connection.RetransmissionTimeout >= 60_000 + (connection.SmoothedRtt >> 2) + 10_000 - 8, $"{connection.RetransmissionTimeout} {connection.SmoothedRtt} {connection.RttVar}");
         }
         finally
@@ -290,6 +292,101 @@ public class AckRecoveryAuditTest
         }
     }
 
+    [Theory]
+    [InlineData(0, 1)] // A small response
+    [InlineData(0, 20)]
+    [InlineData(1, -1)] // A stream
+    public void ALateResponseIsRefused(ushort transmissionMode, int totalGenes)
+    {// The server has needed so long for the response that the record of the request has been released.
+        var terminal = this.CreateTerminal();
+        using var connection = this.CreateConnection(terminal);
+        var sender = this.CreateSender();
+        try
+        {
+            var requests = new uint[3];
+            for (var i = 0; i < requests.Length; i++)
+            {
+                using var request = connection.TryCreateSendTransmission();
+                requests[i] = request!.TransmissionId;
+            }
+
+            var receivers = GetReceivers(connection);
+            for (var i = 0; i < requests.Length; i++)
+            {
+                if (i != 1)
+                {// The first gene of the second response is lost.
+                    ReceiveFirstGene(requests[i]);
+                    Assert.Equal(i + 1, receivers.Count);
+                }
+
+                for (var j = 1; j < 10; j++)
+                {
+                    ReceiveFollowingGene(requests[i], j);
+                }
+
+                // The genes share a notice.
+                var ack = Assert.Single(this.Flush(terminal, connection, sender));
+                Assert.Equal((0, requests[i], 0), (ack.MaxReceivePosition, ack.TransmissionId, ack.Successive));
+                Assert.Empty(ack.Ranges);
+                Assert.Equal(i + 1, receivers.Count);
+            }
+
+            // A server that does not understand it is not told forever.
+            for (var i = 0; i < 20; i++)
+            {
+                ReceiveFirstGene(requests[0]);
+                this.Flush(terminal, connection, sender);
+            }
+
+            ReceiveFirstGene(requests[0]);
+            Assert.Empty(this.Flush(terminal, connection, sender));
+            Assert.Equal(requests.Length, receivers.Count);
+            Assert.Equal(0, connection.ReceiveTransmissionsCount);
+
+            // The client has not created these requests.
+            foreach (var x in new uint[] { 0, requests[^1] + TransmissionSequence.Step, requests[0] + 1, })
+            {
+                ReceiveFirstGene(x);
+                ReceiveFollowingGene(x, 1);
+            }
+
+            Assert.Empty(this.Flush(terminal, connection, sender));
+            Assert.Equal(requests.Length, receivers.Count);
+
+            // The records are released like the others.
+            ReleaseRecords(connection);
+        }
+        finally
+        {
+            sender.Stop();
+        }
+
+        void ReceiveFirstGene(uint transmissionId)
+        {
+            var length = FirstGeneFrame.LengthExcludingFrameType + FirstGeneFrame.MaxGeneLength;
+            var packet = BytePool.Default.Rent(length).AsMemory(0, totalGenes == 1 ? length - 1 : length);
+            packet.Span.Clear();
+            BitConverter.TryWriteBytes(packet.Span, transmissionMode);
+            BitConverter.TryWriteBytes(packet.Span.Slice(2), transmissionId);
+            BitConverter.TryWriteBytes(packet.Span.Slice(6), (ushort)DataControl.Valid);
+            BitConverter.TryWriteBytes(packet.Span.Slice(12), totalGenes);
+            connection.ProcessReceive_FirstGene(packet);
+            packet.Return();
+        }
+
+        void ReceiveFollowingGene(uint transmissionId, int position)
+        {
+            var length = FollowingGeneFrame.LengthExcludingFrameType + FollowingGeneFrame.MaxGeneLength;
+            var packet = BytePool.Default.Rent(length).AsMemory(0, length);
+            packet.Span.Clear();
+            BitConverter.TryWriteBytes(packet.Span, transmissionId);
+            BitConverter.TryWriteBytes(packet.Span.Slice(4), (ushort)DataControl.Valid);
+            BitConverter.TryWriteBytes(packet.Span.Slice(6), position);
+            connection.ProcessReceive_FollowingGene(packet);
+            packet.Return();
+        }
+    }
+
     [Fact]
     public async Task ADiscardedStreamIsReleasedAfterItsEndWasQueued()
     {
@@ -320,6 +417,42 @@ public class AckRecoveryAuditTest
             Assert.True(transmission.IsDisposed);
             Assert.Equal(NetResult.Canceled, await sent.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
             Assert.Equal(0, connection.GetCongestionControl().NumberInFlight);
+            Assert.Equal(0, connection.SendTransmissionsCount);
+        }
+        finally
+        {
+            sender.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task ADiscardedStreamDoesNotKeepTheWindowFull()
+    {// The writer pauses, so it does not notice for a long time that the receiver has discarded the stream.
+        var terminal = this.CreateTerminal();
+        using var connection = this.CreateConnection(terminal);
+        var sender = this.CreateSender();
+        try
+        {
+            var transmission = connection.TryCreateSendTransmission();
+            Assert.NotNull(transmission);
+            Assert.Equal(NetResult.Success, transmission.SendStream(50_000));
+            var stream = new SendStream(transmission, 50_000, 0);
+            Assert.Equal(NetResult.Success, await stream.Send(new byte[5_000], TestContext.Current.CancellationToken));
+            while (transmission.ProcessSingleSend(sender) == ProcessSendResult.Remaining)
+            {
+            }
+
+            Assert.Equal(transmission.GeneSerialMax, connection.GetCongestionControl().NumberInFlight);
+            Assert.Equal(NetResult.Success, await stream.Send(new byte[5_000], TestContext.Current.CancellationToken)); // This part has not been sent yet.
+
+            transmission.ProcessReceive_AckBlock(0, 0, Span<byte>.Empty, 0);
+            Assert.Equal(0, connection.GetCongestionControl().NumberInFlight);
+            Assert.Equal(ProcessSendResult.Complete, transmission.ProcessSingleSend(sender));
+            Assert.Equal(0, connection.GetCongestionControl().NumberInFlight);
+
+            // The writer learns it with its next operation.
+            Assert.Equal(NetTransmissionMode.Stream, transmission.Mode);
+            Assert.Equal(NetResult.Canceled, await stream.Send(new byte[1], TestContext.Current.CancellationToken));
             Assert.Equal(0, connection.SendTransmissionsCount);
         }
         finally
@@ -463,8 +596,10 @@ public class AckRecoveryAuditTest
         }
     }
 
-    [Fact]
-    public async Task AnAbandonedResponseDoesNotBlockTheConnection()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // The server needs so long that the client has released the record of the request.
+    public async Task AnAbandonedResponseDoesNotBlockTheConnection(bool released)
     {
         this.fixture.NetUnit.Responders.Register(SlowBlockResponder.Instance);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -480,9 +615,55 @@ public class AckRecoveryAuditTest
             Assert.Equal(NetResult.Canceled, response.Result);
         }
 
+        if (released)
+        {
+            ReleaseRecords(connection);
+        }
+
         // The server sends the response for nobody. Its genes must not keep the window of the connection full.
         await Task.Delay(SlowBlockResponder.DelayMilliseconds + 300, timeout.Token);
         Assert.Equal(2, await connection.GetService<IBasicService>().IncrementInt(1).WaitAsync(TimeSpan.FromSeconds(5), timeout.Token));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // The server needs so long that the client has released the record of the request.
+    public async Task AnAbandonedStreamDoesNotBlockTheConnection(bool released)
+    {
+        var responder = PausingStreamResponder.Instance;
+        this.fixture.NetUnit.Responders.Register(responder);
+        responder.Written = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        responder.Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        responder.Canceled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        using var connection = await this.fixture.NetUnit.NetTerminal.Connect(Alternative.NetNode, Connection.ConnectMode.NoReuse);
+        Assert.NotNull(connection);
+
+        // The client stops waiting before the stream starts.
+        using (var cancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))
+        {
+            cancellation.CancelAfter(100);
+            var (result, stream) = await connection.SendAndReceiveStream(0, PausingStreamId, cancellation.Token);
+            Assert.Equal(NetResult.Canceled, result);
+            Assert.Null(stream);
+        }
+
+        if (released)
+        {
+            ReleaseRecords(connection);
+        }
+
+        // The server has written the first part for nobody, and waits for the next one. Its genes must not keep the window of the connection full meanwhile.
+        Assert.Equal(NetResult.Success, await responder.Written.Task.WaitAsync(timeout.Token));
+        for (var i = 0; i < 5; i++)
+        {
+            await Task.Delay(50, timeout.Token);
+            Assert.Equal(2, await connection.GetService<IBasicService>().IncrementInt(1).WaitAsync(TimeSpan.FromSeconds(5), timeout.Token));
+        }
+
+        responder.Resume.SetResult();
+        Assert.Equal(NetResult.Canceled, await responder.Canceled.Task.WaitAsync(timeout.Token));
     }
 
     private static void Receive(ReceiveTransmission receiver, int position)
@@ -501,6 +682,26 @@ public class AckRecoveryAuditTest
 
     private static byte[] ToBytes(List<Range> ranges)
         => MemoryMarshal.AsBytes<int>(ranges.SelectMany(x => new[] { x.Start.Value, x.End.Value }).ToArray()).ToArray();
+
+    private static ReceiveTransmission.GoshujinClass GetReceivers(Connection connection)
+        => (ReceiveTransmission.GoshujinClass)typeof(Connection).GetField("receiveTransmissions", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(connection)!;
+
+    private static void ReleaseRecords(Connection connection)
+    {// The time for which the records of ended transmissions are kept passes.
+        var receivers = GetReceivers(connection);
+        using (receivers.LockObject.EnterScope())
+        {
+            Assert.NotEmpty(receivers);
+            foreach (var x in receivers)
+            {
+                Assert.True(x.IsDisposed);
+                x.ReceivedOrDisposedMics -= NetConstants.TransmissionDisposalMics;
+            }
+
+            connection.CleanReceiveTransmission();
+            Assert.Empty(receivers);
+        }
+    }
 
     private static void SetSentMics(SendGene gene, long mics)
         => typeof(SendGene).GetField("<SentMics>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(gene, mics);
@@ -554,8 +755,10 @@ public class AckRecoveryAuditTest
 
     private List<Ack> Flush(ConnectionTerminal terminal, ClientConnection connection, NetSender sender)
     {// Sends the queued acknowledgements of the connection, and reads them as the peer does.
+        // The sender takes a single datagram in this round. Otherwise a test thread that is suspended within ProcessSend() for longer than the delay would send the repetition in the same round.
         connection.AckMics = 0;
         PrepareSender(sender);
+        typeof(NetSender).GetProperty(nameof(NetSender.SendCapacity))!.SetValue(sender, 1);
         terminal.AckQueue.ProcessSend(sender);
         var packets = GetField<Queue<NetSender.Item>>(sender, "itemsIpv4");
         var acks = new List<Ack>();
@@ -631,6 +834,43 @@ public class AckRecoveryAuditTest
             {
                 await Task.Delay(DelayMilliseconds);
                 transmissionContext.SendAndForget(new byte[size], SlowBlockId);
+            });
+        }
+    }
+
+    private sealed class PausingStreamResponder : INetResponder
+    {// Answers with a stream after a while, and pauses after the first part of it.
+        public static readonly PausingStreamResponder Instance = new();
+
+        public TaskCompletionSource<NetResult> Written { get; set; } = new(); // The result of the first part.
+
+        public TaskCompletionSource Resume { get; set; } = new();
+
+        public TaskCompletionSource<NetResult> Canceled { get; set; } = new(); // The first result after the pause that is not a success.
+
+        public ulong DataId => PausingStreamId;
+
+        public void Respond(TransmissionContext transmissionContext)
+        {
+            transmissionContext.Return();
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(300);
+                var (result, stream) = transmissionContext.GetSendStream(300_000);
+                if (stream is null)
+                {
+                    this.Written.TrySetResult(result);
+                    return;
+                }
+
+                this.Written.TrySetResult(await stream.Send(new byte[100_000]));
+                await this.Resume.Task;
+                while ((result = await stream.Send(new byte[1])) == NetResult.Success)
+                {// The notice of the client has not arrived yet.
+                    await Task.Delay(20);
+                }
+
+                this.Canceled.TrySetResult(result);
             });
         }
     }

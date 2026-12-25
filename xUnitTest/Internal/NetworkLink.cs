@@ -10,7 +10,7 @@ using Netsphere.Crypto;
 namespace xUnitTest.NetsphereTest;
 
 /// <summary>
-/// Forwards the datagrams between a client and a server like a network link: with a delay, a loss ratio, a limited rate, or an interruption.<br/>
+/// Forwards the datagrams between a client and a server like a network link: with a delay, a jitter, a loss ratio, duplicates, a limited rate, or an interruption.<br/>
 /// The client connects to <see cref="Port"/> on the loopback address instead of the port of the server.
 /// </summary>
 internal sealed class NetworkLink : IDisposable
@@ -26,10 +26,13 @@ internal sealed class NetworkLink : IDisposable
     private readonly Thread thread;
     private volatile EndPoint? client;
     private volatile int delayMilliseconds;
+    private volatile int jitterMilliseconds;
     private volatile int bytesPerSecond;
     private volatile int queueMilliseconds = 100;
+    private volatile int lossBurstMilliseconds;
     private volatile bool interrupted;
     private double lossRatio;
+    private double duplicateRatio;
 
     public NetworkLink(EndPoint server, int seed = 1)
     {
@@ -58,12 +61,41 @@ internal sealed class NetworkLink : IDisposable
     }
 
     /// <summary>
+    /// Gets or sets the upper limit of a random delay that is added to each datagram. Datagrams overtake each other, unlike with <see cref="DelayMilliseconds"/> alone.
+    /// </summary>
+    public int JitterMilliseconds
+    {
+        get => this.jitterMilliseconds;
+        set => this.jitterMilliseconds = value;
+    }
+
+    /// <summary>
     /// Gets or sets the ratio of the datagrams that are lost at random in each direction, from 0 to 1.
     /// </summary>
     public double LossRatio
     {
         get => Volatile.Read(ref this.lossRatio);
         set => Volatile.Write(ref this.lossRatio, value);
+    }
+
+    /// <summary>
+    /// Gets or sets how long a loss lasts on average: after a datagram is lost at random, every datagram of the same direction is lost for this time, as by a fading radio link.<br/>
+    /// 0 means that each datagram is lost independently. Otherwise <see cref="LossRatio"/> is the ratio of the datagrams that start such a burst.<br/>
+    /// The burst is a time and not a number of datagrams, because a sender that waits longer before each attempt would never get through a burst that is counted in datagrams.
+    /// </summary>
+    public int LossBurstMilliseconds
+    {
+        get => this.lossBurstMilliseconds;
+        set => this.lossBurstMilliseconds = value;
+    }
+
+    /// <summary>
+    /// Gets or sets the ratio of the datagrams that are delivered twice, from 0 to 1.
+    /// </summary>
+    public double DuplicateRatio
+    {
+        get => Volatile.Read(ref this.duplicateRatio);
+        set => Volatile.Write(ref this.duplicateRatio, value);
     }
 
     /// <summary>
@@ -163,16 +195,15 @@ internal sealed class NetworkLink : IDisposable
 
                 Interlocked.Increment(ref direction.Received);
                 var now = Stopwatch.GetTimestamp();
-                long due;
                 lock (direction)
                 {
-                    if (this.interrupted || (this.LossRatio is var ratio && ratio > 0 && direction.Random.NextDouble() < ratio))
+                    if (this.interrupted || this.IsLost(direction, now))
                     {
                         Interlocked.Increment(ref direction.Lost);
                         continue;
                     }
 
-                    due = now;
+                    var due = now;
                     if (this.bytesPerSecond is var rate && rate > 0)
                     {// The datagram leaves after the previous ones.
                         var start = Math.Max(now, direction.BusyUntil);
@@ -187,7 +218,12 @@ internal sealed class NetworkLink : IDisposable
                     }
 
                     due += this.delayMilliseconds * Stopwatch.Frequency / 1000;
-                    direction.Queue.Enqueue((due, buffer.AsSpan(0, r.ReceivedBytes).ToArray()));
+                    var data = buffer.AsSpan(0, r.ReceivedBytes).ToArray();
+                    this.Enqueue(direction, due, data);
+                    if (this.DuplicateRatio is var duplicate && duplicate > 0 && direction.Random.NextDouble() < duplicate)
+                    {
+                        this.Enqueue(direction, due, data);
+                    }
                 }
             }
             catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException)
@@ -198,6 +234,48 @@ internal sealed class NetworkLink : IDisposable
             {
             }
         }
+    }
+
+    private bool IsLost(Direction direction, long now)
+    {// lock (direction)
+        var ratio = this.LossRatio;
+        if (ratio <= 0)
+        {
+            direction.LosingUntil = 0;
+            return false;
+        }
+
+        if (now < direction.LosingUntil)
+        {// The burst continues.
+            return true;
+        }
+
+        if (direction.Random.NextDouble() >= ratio)
+        {
+            return false;
+        }
+
+        if (this.lossBurstMilliseconds is var burst && burst > 0)
+        {// The burst lasts between a half and one and a half of the time.
+            direction.LosingUntil = now + (long)((0.5 + direction.Random.NextDouble()) * burst * Stopwatch.Frequency / 1000);
+        }
+
+        return true;
+    }
+
+    private void Enqueue(Direction direction, long due, byte[] data)
+    {// lock (direction)
+        if (this.jitterMilliseconds is var jitter && jitter > 0)
+        {
+            due += (long)(direction.Random.NextDouble() * jitter * Stopwatch.Frequency / 1000);
+        }
+        else if (due < direction.LastDue)
+        {// The delay may have been reduced. The order of the datagrams is kept.
+            due = direction.LastDue;
+        }
+
+        direction.LastDue = due;
+        direction.Queue.Enqueue(data, (due, direction.Sequence++));
     }
 
     private void Deliver()
@@ -222,13 +300,13 @@ internal sealed class NetworkLink : IDisposable
         {
             byte[] data;
             lock (direction)
-            {// The delay may have been changed, so that the datagrams are not in order of their time. The order of the datagrams is kept.
-                if (!direction.Queue.TryPeek(out var item) || item.Due > now)
+            {
+                if (!direction.Queue.TryPeek(out _, out var priority) || priority.Due > now)
                 {
                     return;
                 }
 
-                data = direction.Queue.Dequeue().Data;
+                data = direction.Queue.Dequeue();
             }
 
             try
@@ -249,11 +327,14 @@ internal sealed class NetworkLink : IDisposable
         }
 
 #pragma warning disable SA1401 // Fields should be private
-        public readonly Queue<(long Due, byte[] Data)> Queue = new();
+        public readonly PriorityQueue<byte[], (long Due, long Sequence)> Queue = new(); // Ordered by the time, then by the arrival.
         public readonly Random Random;
         public long BusyUntil;
+        public long LastDue;
+        public long Sequence;
         public long Received;
         public long Lost;
+        public long LosingUntil; // The end of the current burst of losses.
 #pragma warning restore SA1401 // Fields should be private
     }
 }

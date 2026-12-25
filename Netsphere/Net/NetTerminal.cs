@@ -34,8 +34,7 @@ public class NetTerminal : UnitBase, IUnitPreparable, IUnitExecutable
     public NetTerminal(UnitContext unitContext, LogUnit logUnit, NetBase netBase, NetStats netStats, IRelayControl relayControl)
         : base(unitContext)
     {
-        this.root = unitContext.ExecutionRoot;
-        this.ExecutionGroup = new(this.root, false, GroupName);
+        this.ExecutionGroup = new(unitContext.ExecutionRoot, false, GroupName);
         this.LogUnit = logUnit;
         this.NetBase = netBase;
         this.NetStats = netStats;
@@ -52,8 +51,6 @@ public class NetTerminal : UnitBase, IUnitPreparable, IUnitExecutable
     }
 
     #region FieldAndProperty
-
-    private readonly ExecutionRoot root;
 
     /// <summary>
     /// Gets the execution group that runs the threads and tasks of the terminal.
@@ -168,7 +165,7 @@ public class NetTerminal : UnitBase, IUnitPreparable, IUnitExecutable
     /// </summary>
     /// <param name="address">The address.</param>
     /// <param name="endpointResolution">How to select between IPv4 and IPv6.</param>
-    /// <param name="endPoint">The endpoint.</param>
+    /// <param name="endPoint">The endpoint. Its <see cref="IPEndPoint"/> can be shared with other callers and with the connections of the library, and must not be modified.</param>
     /// <returns><see langword="true"/> if the address has a suitable endpoint.</returns>
     public bool TryCreateEndpoint(ref NetAddress address, EndpointResolution endpointResolution, out NetEndpoint endPoint)
         => this.NetStats.TryCreateEndpoint(ref address, endpointResolution, out endPoint);

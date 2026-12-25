@@ -286,12 +286,14 @@ public class RequestTimeoutAuditTest
 
     [Theory]
     [InlineData(0, 1)] // The request was sent once: its response shows that the path works.
-    [InlineData(1, 8)] // The request was sent again: its delivery says nothing about the timeout (Karn's algorithm).
+    [InlineData(1, 8)] // The request was sent again a moment ago: the response answers an earlier datagram, which says nothing about the timeout (Karn's algorithm).
     [InlineData(2, 8)] // The response belongs to another request.
-    public async Task ResponseEndsTheBackoffOfARequestSentOnce(int scenario, int expected)
+    [InlineData(3, 1)] // The request was sent again a round trip ago: like the acknowledgement of such a gene, the response ends the backoff, so that heavy loss does not keep the longest interval.
+    public async Task ResponseEndsTheBackoffLikeAnAcknowledgement(int scenario, int expected)
     {
         using var connection = this.CreateConnection(new() { MaxTransmissions = 10, }, this.CreateConnectionTerminal());
         connection.CongestionControl = new NoCongestionControl(); // No thread processes it, so that only the test sends again.
+        connection.AddRtt(1_000_000); // A response counts as too early for 750 milliseconds after the request was sent again.
         var sender = this.CreateSender();
         try
         {
@@ -306,11 +308,16 @@ public class RequestTimeoutAuditTest
             send.ProcessSingleSend(sender);
             var gene = GetField<SendGene>(send, "gene0");
             Assert.Equal(SendGene.State.Sent, gene.CurrentState);
-            if (scenario == 1)
+            if (scenario == 1 || scenario == 3)
             {
-                typeof(SendGene).GetField("<SentMics>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(gene, Mics.FastSystem - Mics.FromSeconds(10));
+                var sentMics = typeof(SendGene).GetField("<SentMics>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                sentMics.SetValue(gene, Mics.FastSystem - Mics.FromSeconds(10));
                 Assert.True(gene.Resend_NotThreadSafe(sender, 0));
                 Assert.Equal(SendGene.State.Resent, gene.CurrentState);
+                if (scenario == 3)
+                {// The round trip takes a second: after 900 milliseconds the response may answer the last datagram.
+                    sentMics.SetValue(gene, Mics.FastSystem - 900_000);
+                }
             }
 
             // Earlier requests were lost. With deferred acknowledgements the response arrives before the acknowledgement of the request.
@@ -318,6 +325,54 @@ public class RequestTimeoutAuditTest
             Respond(connection, receiver.TransmissionId, false);
             Assert.Equal(expected, connection.Taichi);
             (await completion.Task.WaitAsync(WaitLimit, TestToken)).Return();
+        }
+        finally
+        {
+            connection.CloseAllTransmission();
+            sender.Stop();
+        }
+    }
+
+    [Theory]
+    [InlineData(0, 1)] // No acknowledgement arrived: nothing is known.
+    [InlineData(1, 1)] // The acknowledgement that every request gets.
+    [InlineData(2, 8)] // The peer received the request twice: it was sent again although it had arrived. From now on only a gene that was sent once ends the backoff.
+    public async Task AcknowledgementsAfterTheResponseShowANeedlessRetransmission(int acknowledgements, int expected)
+    {
+        using var connection = this.CreateConnection(new() { MaxTransmissions = 10, }, this.CreateConnectionTerminal());
+        connection.CongestionControl = new NoCongestionControl(); // No thread processes it, so that only the test sends again.
+        var sender = this.CreateSender();
+        try
+        {
+            var send = connection.TryCreateSendTransmission();
+            Assert.NotNull(send);
+            var completion = new TaskCompletionSource<NetResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var receiver = connection.TryCreateReceiveTransmission(send.TransmissionId, completion);
+            Assert.NotNull(receiver);
+            var block = BytePool.Default.Rent(16).AsMemory(0, 16);
+            Assert.Equal(NetResult.Success, send.SendBlock(0, 1, block, null));
+            block.Return();
+            send.ProcessSingleSend(sender);
+            var gene = GetField<SendGene>(send, "gene0");
+            var sentMics = typeof(SendGene).GetField("<SentMics>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            sentMics.SetValue(gene, Mics.FastSystem - Mics.FromSeconds(10));
+            Assert.True(gene.Resend_NotThreadSafe(sender, 0));
+            sentMics.SetValue(gene, Mics.FastSystem - 90_000);
+
+            // With deferred acknowledgements the response arrives first, and the caller releases the request. Its acknowledgements find no transmission.
+            var transmissionId = send.TransmissionId;
+            Respond(connection, receiver.TransmissionId, false);
+            (await completion.Task.WaitAsync(WaitLimit, TestToken)).Return();
+            send.Dispose();
+            for (var i = 0; i < acknowledgements; i++)
+            {
+                AcknowledgeBurst(connection, transmissionId);
+            }
+
+            // The acknowledgement of a gene that was sent again a round trip ago ends the backoff, unless a needless retransmission has been noticed.
+            connection.Taichi = 8;
+            connection.ProcessAcknowledged(2, Mics.FastSystem - 90_000, true);
+            Assert.Equal(expected, connection.Taichi);
         }
         finally
         {
@@ -408,7 +463,7 @@ public class RequestTimeoutAuditTest
         {
             // The address of the node differs from the endpoint in this test. The datagrams of the transmissions go to the endpoint as well.
             connection.SendReceivePosition(1, 1);
-            connection.SendCloseFrame();
+            connection.SendCloseFrame(default);
             var items = PacketTerminalAccess.GetPackets(packets);
             Assert.Equal(2, items.Length);
             Assert.All(items, x => Assert.Same(connection.DestinationEndpoint.EndPoint, x.EndPoint));
@@ -455,6 +510,15 @@ public class RequestTimeoutAuditTest
                 Assert.Equal(rpcStream.Result == NetResult.Success, rpcStream.Stream is not null);
                 return rpcStream.Result;
         }
+    }
+
+    private static void AcknowledgeBurst(Connection connection, uint transmissionId)
+    {// The acknowledgement of a burst: int -1, uint TransmissionId.
+        var frame = BytePool.Default.Rent(8).AsMemory(0, 8);
+        BitConverter.TryWriteBytes(frame.Span, -1);
+        BitConverter.TryWriteBytes(frame.Span.Slice(4), transmissionId);
+        connection.ProcessReceive_Ack(frame);
+        frame.Return();
     }
 
     private static void Acknowledge(Connection connection, uint transmissionId, int successiveReceivedPosition)

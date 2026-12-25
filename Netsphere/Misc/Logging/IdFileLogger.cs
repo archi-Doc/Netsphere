@@ -40,7 +40,7 @@ public class IdFileLogger<TOption> : BufferedLogOutput
     {
         if (this.options.MaxQueueLength <= 0 || this.worker.Count < this.options.MaxQueueLength)
         {
-            this.worker.Add(new(logEvent));
+            this.worker.Add(logEvent);
         }
     }
 

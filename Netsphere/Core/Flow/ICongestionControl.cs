@@ -27,6 +27,12 @@ internal interface ICongestionControl
 
     void RemoveInFlight(SendGene sendGene, bool ack);
 
+    /// <summary>
+    /// Counts a gene as delivered that is released before its acknowledgement arrives. The response to the request shows that the peer has received it, but not how long that took.
+    /// </summary>
+    /// <param name="sendGene">The gene.</param>
+    void ReportDelivered(SendGene sendGene);
+
     void LossDetected(SendGene sendGene);
 
     void AddRtt(int rttMics);

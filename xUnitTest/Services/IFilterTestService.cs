@@ -18,6 +18,10 @@ public interface IFilterTestService : INetService
     public Task<int> IncrementAndMultiply2(int x);
 
     public Task<int> Multiply2AndIncrement(int x);
+
+    public Task<string?> GetArguments(string text);
+
+    public Task<string?> GetNullArguments(string text);
 }
 
 [NetObject]
@@ -41,4 +45,10 @@ public class FilterTestServiceImpl : IFilterTestService
     [NetServiceFilter<IncrementIntFilter>(Order = 1)]
     [NetServiceFilter<MultiplyIntFilter>(Order = 0)]
     public async Task<int> Multiply2AndIncrement(int x) => x;
+
+    [NetServiceFilter<ArgumentTypeFilter>(Arguments = new object[] { 1, -2L, 3u, 4ul, (byte)5, (sbyte)-6, (short)-7, (ushort)8, 1.5f, 2.5d, 9d, DayOfWeek.Friday, 'c', "text", true, })]
+    public async Task<string?> GetArguments(string text) => text;
+
+    [NetServiceFilter<ArgumentTypeFilter>(Arguments = null!)]
+    public async Task<string?> GetNullArguments(string text) => text;
 }

@@ -84,7 +84,7 @@ public static class Time
         }
 
         TimeCorrection.GetCorrectedMics(out var mics);
-        return new DateTime(mics * TimeSpan.TicksPerMicrosecond);
+        return new DateTime(mics * TimeSpan.TicksPerMicrosecond, DateTimeKind.Utc); // The same kind as with a correction: an unspecified kind is converted as local time.
     }
 
     /// <summary>

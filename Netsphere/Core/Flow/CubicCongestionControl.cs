@@ -17,6 +17,8 @@ public class CubicCongestionControl : ICongestionControl
     private const double MinCwnd = 2;
     private const double MinLossyCwnd = InitialCwnd; // The lower limit when packets are lost although the path is not congested (see GetMinCwnd).
     private const double InterruptionThreshold = 0.5d; // The ratio of lost packets above which the path is not only lossy.
+    private const int InterruptionRounds = 2; // The rounds of timeout retransmissions without an acknowledgement in between that show an interrupted path.
+    private const double BurstGenes = InitialCwnd; // With nothing in flight, at most this number of genes leaves at once, like the initial window. Further genes are paced.
     private const double BurstRatio = 1.5d;
     private const double BurstRatioInv = 1.0d / BurstRatio;
     private const double Beta = 0.2d;
@@ -27,7 +29,12 @@ public class CubicCongestionControl : ICongestionControl
     private const int HystartRttSamples = 8;
     private const int HystartMinEta = 4_000;
     private const int HystartMaxEta = 16_000;
+    private const int CssGrowthDivisor = 4; // Conservative slow start increases the window by a quarter of the acknowledged genes.
+    private const int CssRounds = 5; // Conservative slow start ends slow start after these rounds, unless the round-trip time falls again.
     private const int MaxFreeNodes = 1_024;
+    private const int ReorderingCredit = 16; // The genes that are sent again after the wait for overtaken datagrams until the wait is halved.
+    private const double MinBrakeSamples = 32d; // Without a queue, the ratio of lost packets is taken over at least this number of packets.
+    private const long UndoRetentionMics = 2_000_000; // A reduction is taken back only by a gene that was sent within this time after the last round of timeout retransmissions started.
 
     /// <summary>
     /// Calculates an approximate cubic root.
@@ -60,8 +67,8 @@ public class CubicCongestionControl : ICongestionControl
         this.cwnd = InitialCwnd;
         this.ssthresh = MaxCwnd;
         this.slowstart = true;
-        this.capacity = 1; // An unused window lets one gene through at once.
-        this.capacityInt = 1;
+        this.capacity = BurstGenes; // A new connection has sent nothing yet.
+        this.capacityInt = (int)this.capacity;
         this.UpdateRegen();
 
         if (NetConstants.LogLowLevelNet &&
@@ -104,7 +111,7 @@ public class CubicCongestionControl : ICongestionControl
             }
             else
             {
-                return (this.negativeFactor - 1d) / total; // Decrease sensitivity by subtracting 1.
+                return Math.Max(0, (this.negativeFactor - 1d) / total); // Decrease sensitivity by subtracting 1.
             }
         }
     }
@@ -157,6 +164,18 @@ public class CubicCongestionControl : ICongestionControl
     private long refractoryMics;
     private long brakeMics; // When the brake was last applied.
     private long resendMics; // When the last round of timeout retransmissions started.
+    private long roundMics; // How long the oldest gene had waited when that round started.
+    private long undoMics; // 0: no reduction can be taken back. Otherwise the longest wait of the rounds since the window was reduced because of a round.
+    private double undoCwnd; // The window before that reduction.
+    private double undoSsthresh; // The slow start threshold before that reduction.
+    private double undoLastMaxCwnd; // The last maximum before that reduction.
+    private bool undoSlowstart; // Whether slow start was in progress before that reduction.
+    private bool roundPending; // A round of timeout retransmissions has reported failures since the brake last judged them, and no loss was detected since the round started.
+    private bool roundAcknowledged; // The value of acknowledged when that round started.
+    private long sentMics; // When a gene was last sent.
+    private int silentRounds; // The rounds of timeout retransmissions since a gene was last acknowledged.
+    private int reorderingMics; // How long a gene waits after its loss was detected before it is sent again, because the datagrams overtake each other on this path (0 until that is observed).
+    private int reorderingCredit; // The genes that are sent again after this wait until it is halved.
     private bool acknowledged = true; // Whether a gene has been acknowledged since the window was last reduced.
     private uint deliverySuccess;
     private uint deliveryFailure;
@@ -169,6 +188,8 @@ public class CubicCongestionControl : ICongestionControl
     private int previousMinRtt;
     private int currentMinRtt = int.MaxValue;
     private int currentRttSamples;
+    private int cssRounds; // 0: slow start. Otherwise the round of conservative slow start, which follows an increase of the round-trip time.
+    private int cssBaselineMinRtt; // The round-trip time at which conservative slow start began.
 
     #endregion
 
@@ -177,6 +198,7 @@ public class CubicCongestionControl : ICongestionControl
     {
         using (this.lockObject.EnterScope())
         {
+            this.sentMics = Mics.FastSystem;
             if (sendGene.Node is UnorderedLinkedList<SendGene>.Node node)
             {
                 this.genesInFlight.MoveToLast(node);
@@ -201,19 +223,39 @@ public class CubicCongestionControl : ICongestionControl
         {
             if (ack && sendGene.Node is not null)
             {
-                this.ackCount++;
-                this.acknowledged = true;
-                this.ReportDeliverySuccess();
-                if (sendGene.CurrentState == SendGene.State.Sent)
-                {
-                    this.Connection.ResetTaichi();
+                this.ProcessDelivery();
+                var timed = true;
+                if (sendGene.LossMics != 0)
+                {// The loss of the gene was detected. An acknowledgement that arrives early shows that the datagram was overtaken, not that the timeout is too short.
+                    timed = false;
+                    var currentMics = Mics.FastSystem;
+                    if (sendGene.CurrentState == SendGene.State.LossDetected ||
+                        currentMics - sendGene.SentMics < this.Connection.EarliestAckMics)
+                    {// The gene was not lost: it arrived after genes that were sent later. From now on, a gene waits that long before it is sent again.
+                        var delay = (int)Math.Min(currentMics - sendGene.LossMics, this.Connection.SmoothedRtt);
+                        this.reorderingMics = Math.Max(this.reorderingMics, Math.Min(delay + (delay >> 2) + 1_000, this.Connection.SmoothedRtt));
+                        this.reorderingCredit = ReorderingCredit;
+                    }
                 }
+
+                this.Connection.ProcessAcknowledged(sendGene.SendCount, sendGene.SentMics, timed);
             }
 
             if (sendGene.Node is UnorderedLinkedList<SendGene>.Node node)
             {
                 // Console.WriteLine($"RemoveInFlight {this.Connection.IsClient} {sendGene.GeneSerial}/{sendGene.SendTransmission.GeneSerialMax}");
                 this.ReleaseNode(sendGene, node);
+            }
+        }
+    }
+
+    void ICongestionControl.ReportDelivered(SendGene sendGene)
+    {
+        using (this.lockObject.EnterScope())
+        {
+            if (sendGene.Node is not null)
+            {// Sent, and not acknowledged yet.
+                this.ProcessDelivery();
             }
         }
     }
@@ -228,6 +270,7 @@ public class CubicCongestionControl : ICongestionControl
             }
 
             sendGene.SetLossDetected();
+            sendGene.LossMics = Mics.FastSystem;
             this.genesLossDetected.Enqueue(sendGene);
         }
     }
@@ -255,7 +298,13 @@ public class CubicCongestionControl : ICongestionControl
             this.ProcessFactor();
 
             // CongestionControl: Cubic (cwnd)
-            this.capacityLimited |= (this.genesInFlight.Count * 8) >= (this.capacityInt * 7);
+            // The window grows only while it is in use. It is compared with the window itself and not with the capacity, which follows the genes in flight:
+            // otherwise a steady flow of a few genes would raise the window to its maximum, and the first large block would be sent without congestion control.
+            // Slow start doubles the window per round trip, so half of it is in use there.
+            var inFlight = this.genesInFlight.Count;
+            var window = (int)this.cwnd;
+            this.capacityLimited |= this.slowstart ? (inFlight * 2) >= window : (inFlight * 8) >= (window * 7);
+
             this.cubicIntervalMics += elapsedMics;
             if (this.cubicCount++ >= CubicThreshold)
             {
@@ -263,8 +312,6 @@ public class CubicCongestionControl : ICongestionControl
                 {// Capacity limited
                     this.capacityLimited = false;
                     this.UpdateCubic((double)this.ackCount);
-                    this.UpdateRegen();
-
                     if (NetConstants.LogLowLevelNet)
                     {
                         this.logger?.GetWriter(LogLevel.Debug)?.Write($"cwnd:{this.cwnd:F2} {this.increasePerAck:F3} k:{this.k:F2} tcp:{this.tcpCwnd:F2}");
@@ -275,6 +322,8 @@ public class CubicCongestionControl : ICongestionControl
                 {// The window was not in use, so this interval does not belong to the cubic epoch. Otherwise the window would jump far above the last maximum after a pause.
                     this.epochStart = Math.Min(this.epochStart + this.cubicIntervalMics, Mics.FastSystem);
                 }
+
+                this.UpdateRegen(); // Also for an unused window: the pacing follows the round-trip time.
 
                 this.cubicCount = 0;
                 this.cubicIntervalMics = 0;
@@ -298,6 +347,35 @@ public class CubicCongestionControl : ICongestionControl
     {
         using (this.lockObject.EnterScope())
         {
+            if (this.undoMics != 0)
+            {// The first gene that was sent once since the window was reduced because of a round of timeout retransmissions tells the round-trip time.
+                if (rttMics >= this.undoMics && Mics.FastSystem - rttMics - this.resendMics <= UndoRetentionMics)
+                {// The round trip takes longer than the rounds had waited: the timeout was too short for this path, for example because its delay has grown.
+                    // The gene belongs to the exchange of those rounds: a gene that was sent much later tells nothing about them.
+                    // The rounds say nothing about loss, so the reduction is taken back. Otherwise the transfer would continue with a small window and without slow start.
+                    if (this.cwnd < this.undoCwnd)
+                    {
+                        this.cwnd = this.undoCwnd;
+                    }
+
+                    this.ssthresh = this.undoSsthresh;
+                    this.lastMaxCwnd = this.undoLastMaxCwnd;
+                    this.slowstart = this.undoSlowstart;
+                    this.epochStart = 0;
+                    if (this.slowstart)
+                    {// Slow start looks for the capacity of the path as it is now. The round-trip times of the rounds before say nothing about a queue on it,
+                        // and compared with them the longer round trip would look like one.
+                        this.cssRounds = 0;
+                        this.previousMinRtt = 0;
+                        this.currentRttSamples = 0;
+                        this.currentMinRtt = int.MaxValue;
+                        this.currentRoundMics = Mics.FastSystem;
+                    }
+                }
+
+                this.undoMics = 0;
+            }
+
             if (this.slowstart)
             {
                 // The sample count and minimum belong to the same round. Updating them under the
@@ -305,6 +383,23 @@ public class CubicCongestionControl : ICongestionControl
                 this.currentRttSamples++;
                 this.currentMinRtt = Math.Min(this.currentMinRtt, rttMics);
             }
+        }
+    }
+
+    private void ProcessDelivery()
+    {// using (this.lockObject.EnterScope())
+        this.ackCount++;
+        this.acknowledged = true;
+        this.ReportDeliverySuccess();
+        if (this.silentRounds != 0)
+        {
+            if (this.silentRounds >= InterruptionRounds && this.slowstart)
+            {// The path was interrupted while slow start was still looking for its capacity. Nothing arrived, which tells nothing about the capacity:
+                // slow start continues from the reduced window. Otherwise an interruption during the first packets would leave the connection with a window of a few packets.
+                this.ssthresh = MaxCwnd;
+            }
+
+            this.silentRounds = 0;
         }
     }
 
@@ -325,7 +420,15 @@ public class CubicCongestionControl : ICongestionControl
         Volatile.Write(ref this.deliverySuccess, 0);
         Volatile.Write(ref this.deliveryFailure, 0);
 
-        var failureRatio = this.FailureRatio;
+        // Without a queue, a few lost packets in a small window say nothing about congestion, and the ratio of so few packets is far above the ratio of the path.
+        // The first packets of a connection would end slow start by chance, and it would continue with a window of a few packets.
+        var total = this.positiveFactor + this.negativeFactor;
+        if (total < MinBrakeSamples && !this.IsQueueing())
+        {
+            total = MinBrakeSamples;
+        }
+
+        var failureRatio = total == 0 ? 0 : (this.negativeFactor - 1d) / total; // See FailureRatio.
         if (failureRatio > BrakeThreshold)
         {
             if (NetConstants.LogLowLevelNet)
@@ -350,11 +453,33 @@ public class CubicCongestionControl : ICongestionControl
 
     private void Brake(double lossRatio)
     {
+        // What the failures came from, and whether a gene had been acknowledged, is taken from the moment at which a round started:
+        // an acknowledgement that arrives between the round and this call must not change the judgement.
+        var round = this.roundPending;
+        this.roundPending = false;
         this.brakeMics = Mics.FastSystem;
         this.refractoryMics = this.brakeMics + this.Connection.SmoothedRtt;
-        if (!this.acknowledged)
+        if (!(round ? this.roundAcknowledged : this.acknowledged))
         {// Nothing has been acknowledged since the last reduction. This is the same interruption, and the retransmission interval already limits the traffic.
             return;
+        }
+
+        if (round)
+        {// The reduction follows a round of timeout retransmissions.
+            // Keep the state before the first of these reductions: it is restored if the timeout turns out to be shorter than the round trip (see AddRtt).
+            if (this.undoMics == 0)
+            {
+                this.undoCwnd = this.cwnd;
+                this.undoSsthresh = this.ssthresh;
+                this.undoLastMaxCwnd = this.lastMaxCwnd;
+                this.undoSlowstart = this.slowstart;
+            }
+
+            this.undoMics = Math.Max(this.undoMics, this.roundMics);
+        }
+        else
+        {// Detected loss: this reduction, and any before it, stays.
+            this.undoMics = 0;
         }
 
         this.acknowledged = false;
@@ -368,6 +493,11 @@ public class CubicCongestionControl : ICongestionControl
             this.lastMaxCwnd = this.cwnd;
         }
 
+        // Slow start has not looked for the capacity yet while the window is the initial one: a loss there says nothing about it,
+        // and the window would stay at a few packets and grow by a fraction of a packet per round trip. Slow start continues from the reduced window.
+        // The queue signal is not asked here: it is also set by jitter, and at the start of a connection whose first round-trip time was long.
+        // Ending slow start by it made transfers on such paths about 50 % slower, and it brought nothing measurable on a path that carries less than this window.
+        var initial = this.slowstart && this.cwnd <= InitialCwnd;
         var minCwnd = Math.Min(this.cwnd, this.GetMinCwnd(lossRatio)); // A loss never raises the window.
         this.cwnd *= 1 - Beta;
         if (this.cwnd < minCwnd)
@@ -375,7 +505,15 @@ public class CubicCongestionControl : ICongestionControl
             this.cwnd = minCwnd;
         }
 
-        this.ssthresh = this.cwnd;
+        if (!initial)
+        {
+            this.ssthresh = this.cwnd;
+            if (!round)
+            {// Detected loss ends slow start here. After a round it ends with the next acknowledgements, unless the path turns out to have been interrupted (see RemoveInFlight), or the timeout to have been too short (see AddRtt).
+                this.slowstart = false;
+                this.cssRounds = 0;
+            }
+        }
     }
 
     private double GetMinCwnd(double lossRatio)
@@ -402,22 +540,44 @@ public class CubicCongestionControl : ICongestionControl
         SendGene? gene;
 
         // Loss detection
+        var currentMics = Mics.FastSystem;
+        var timeout = this.Connection.RetransmissionTimeout;
+        var reorderingMics = Math.Min(this.reorderingMics, (timeout - this.Connection.SmoothedRtt) >> 1); // The wait ends well before the timeout, which would start a round of retransmissions.
         var lossCount = this.genesLossDetected.Count;
-        while (resendCapacity > 0 && netSender.CanSend && lossCount-- > 0 && this.genesLossDetected.TryDequeue(out gene))
+        while (resendCapacity > 0 && netSender.CanSend && lossCount-- > 0 && this.genesLossDetected.TryPeek(out gene))
         {
             if (gene.Node is not UnorderedLinkedList<SendGene>.Node node || gene.CurrentState != SendGene.State.LossDetected)
             {
+                this.genesLossDetected.Dequeue();
                 continue;
             }
 
+            if (currentMics - gene.LossMics < reorderingMics)
+            {// The gene may still be acknowledged: its datagram, or a datagram that was sent before it, may have been overtaken.
+                // The genes behind it were detected later and wait as well, so the queue is not searched in every round.
+                break;
+            }
+
+            this.genesLossDetected.Dequeue();
             if (!gene.CanResend)
-            {
+            {// The gene was sent a moment ago.
                 this.genesLossDetected.Enqueue(gene);
                 continue;
             }
 
             resendCapacity--;
+            this.roundPending = false; // Detected loss: a reduction that follows it stays.
             this.ReportDeliveryFailure();
+            if (this.reorderingMics > 0 && --this.reorderingCredit <= 0)
+            {// These genes were lost, and none was overtaken meanwhile.
+                this.reorderingCredit = ReorderingCredit;
+                this.reorderingMics >>= 1;
+                if (this.reorderingMics < 1_000)
+                {
+                    this.reorderingMics = 0;
+                }
+            }
+
             if (!gene.Resend_NotThreadSafe(netSender, 0))
             {// Cannot send
                 this.ReleaseNode(gene, node);
@@ -433,8 +593,6 @@ public class CubicCongestionControl : ICongestionControl
             }
         }
 
-        var currentMics = Mics.FastSystem;
-        var timeout = this.Connection.RetransmissionTimeout;
         var taichiTimeout = this.Connection.TaichiTimeout;
         while (resendCapacity > 0 && netSender.CanSend && this.genesInFlight.First is { } firstNode)
         {// Retransmission. (Do not check IsCongested, as it causes Genes in-flight to be stuck and stops transmission)
@@ -454,12 +612,31 @@ public class CubicCongestionControl : ICongestionControl
                     break;
                 }
 
+                if (this.undoMics != 0 && gene.SentMics - this.resendMics > UndoRetentionMics)
+                {// The kept state belongs to the rounds of an earlier exchange: that reduction stays, and the state before this round is kept instead.
+                    this.undoMics = 0;
+                }
+
                 this.resendMics = currentMics;
+                this.roundMics = elapsedMics;
+                this.roundPending = true;
+                this.roundAcknowledged = this.acknowledged;
+                if (this.undoMics != 0 && this.undoMics < elapsedMics)
+                {// A reduction is taken back only if the round trip is longer than every round since then had waited.
+                    this.undoMics = elapsedMics;
+                }
+
+                if (this.silentRounds++ > 0)
+                {// Nothing was acknowledged since the previous round: the path is interrupted. The time until it answers again does not belong to the cubic epoch,
+                    // otherwise the window would jump far above the last maximum.
+                    this.epochStart = 0;
+                }
+
                 this.Connection.DoubleTaichi();
             }
 
             resendCapacity--;
-            if (this.brakeMics < this.resendMics)
+            if (this.brakeMics < this.resendMics && gene.SendTransmission.CountsAsLost(gene))
             {// A round is a single loss event.
                 this.ReportDeliveryFailure();
             }
@@ -469,6 +646,7 @@ public class CubicCongestionControl : ICongestionControl
                 this.logger?.GetWriter(LogLevel.Debug)?.Write($"Resend(timeout2): {gene.GeneSerial}/{gene.SendTransmission.GeneSerialMax} ({this.Connection.IsClient}) {gene.SendTransmission.Connection.RetransmissionTimeout} mics");
             }
 
+            gene.LossMics = 0;
             if (!gene.Resend_NotThreadSafe(netSender, 0))
             {// Cannot send
                 this.ReleaseNode(gene, firstNode);
@@ -521,8 +699,22 @@ public class CubicCongestionControl : ICongestionControl
         }
         else
         {// Not capacity limited (capacity > this.genesInFlight.Count).
-            var upperLimit = this.genesInFlight.Count + Math.Max(this.boost, 1d); // At least one gene: otherwise a boost below one gene per round makes an unused window congested.
-            if (this.capacity > upperLimit)
+            // Nothing in flight: the first genes are not paced, like the initial window, so that a short block or a response leaves at once.
+            // Further genes are paced, which also spreads their acknowledgements over several Ack frames: the loss of a single frame then costs no timeout.
+            var inFlight = this.genesInFlight.Count;
+            var upperLimit = inFlight + Math.Max(this.boost, 1d); // At least one gene: otherwise a boost below one gene per round makes an unused window congested.
+            if (inFlight == 0)
+            {// Nothing in flight: the genes that the pacing would have sent since the last one are available at once, up to the initial window.
+                // A short block or a response leaves without delay. A transfer whose window happens to be empty is still paced, which a link with a short queue needs.
+                upperLimit = Math.Max(upperLimit, Math.Min((Mics.FastSystem - this.sentMics) * this.regen / 1_000d, BurstGenes));
+            }
+
+            if (upperLimit > this.cwnd)
+            {// The window may have been reduced meanwhile.
+                upperLimit = this.cwnd;
+            }
+
+            if (inFlight == 0 || this.capacity > upperLimit)
             {
                 this.capacity = upperLimit;
             }
@@ -538,25 +730,34 @@ public class CubicCongestionControl : ICongestionControl
     private void UpdateCubic(double acked)
     {
         if (this.slowstart)
-        {// Hystart
+        {// HyStart++ (RFC 9406)
             var currentMinRtt = this.currentMinRtt;
             var currentRttSamples = this.currentRttSamples;
 
-            if (this.cwnd >= HystartMinCwnd &&
-                currentRttSamples >= HystartRttSamples &&
-                currentMinRtt != 0 &&
-                this.previousMinRtt != 0)
+            if (currentRttSamples >= HystartRttSamples &&
+                currentMinRtt != 0)
             {
-                var eta = Math.Clamp(currentMinRtt >> 3, HystartMinEta, HystartMaxEta);
-                if (currentMinRtt >= (this.previousMinRtt + eta))
-                {// Exit slow start
-                    if (NetConstants.LogLowLevelNet)
-                    {
-                        this.logger?.GetWriter(LogLevel.Debug)?.Write($"Hystart MinRtt Current  {currentMinRtt / 1000} ms Previous {this.previousMinRtt / 1000} ms");
-                        this.logger?.GetWriter(LogLevel.Debug)?.Write("Exit slow start");
+                if (this.cssRounds > 0)
+                {
+                    if (currentMinRtt < this.cssBaselineMinRtt)
+                    {// The round-trip time has fallen again: its increase came from jitter, not from a queue. Resume slow start.
+                        this.cssRounds = 0;
                     }
+                }
+                else if (this.cwnd >= HystartMinCwnd &&
+                    this.previousMinRtt != 0)
+                {
+                    var eta = Math.Clamp(currentMinRtt >> 3, HystartMinEta, HystartMaxEta);
+                    if (currentMinRtt >= (this.previousMinRtt + eta))
+                    {// The round-trip time increases, so a queue may be building up. Continue with conservative slow start, which shows whether the increase lasts.
+                        if (NetConstants.LogLowLevelNet)
+                        {
+                            this.logger?.GetWriter(LogLevel.Debug)?.Write($"Hystart MinRtt Current  {currentMinRtt / 1000} ms Previous {this.previousMinRtt / 1000} ms");
+                        }
 
-                    this.slowstart = false;
+                        this.cssBaselineMinRtt = currentMinRtt;
+                        this.cssRounds = 1;
+                    }
                 }
             }
 
@@ -570,16 +771,28 @@ public class CubicCongestionControl : ICongestionControl
 
                 this.currentRttSamples = 0;
                 this.currentMinRtt = int.MaxValue;
+
+                if (this.cssRounds > 0 && currentRttSamples > 0 && this.cssRounds++ >= CssRounds)
+                {// Exit slow start. A round without a round-trip time is not counted: the path is interrupted, or every gene was sent again, which tells nothing about a queue.
+                    if (NetConstants.LogLowLevelNet)
+                    {
+                        this.logger?.GetWriter(LogLevel.Debug)?.Write("Exit slow start");
+                    }
+
+                    this.cssRounds = 0;
+                    this.slowstart = false;
+                }
             }
         }
 
         if (this.slowstart)
         {
             // var cwnd = Math.Min(this.cwnd + acked, this.ssthresh);
-            var cwnd = this.cwnd + acked;
+            var cwnd = this.cwnd + (this.cssRounds > 0 ? acked / CssGrowthDivisor : acked);
             if (cwnd > this.ssthresh)
             {
                 this.slowstart = false;
+                this.cssRounds = 0;
             }
             else
             {

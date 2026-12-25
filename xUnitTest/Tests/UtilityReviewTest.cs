@@ -1,6 +1,7 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using Arc;
@@ -401,6 +402,22 @@ public class UtilityReviewTest
         {
             Assert.True(NetAddress.TryParse(source, out var address));
             return address.IsPrivateOrLocalLoopbackAddress();
+        }
+    }
+
+    [Fact]
+    public void TheNameOfTheAlternativeAddressDoesNotDependOnTheCulture()
+    {// The lower case of I is another letter in Turkish.
+        var culture = CultureInfo.CurrentCulture;
+        CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR");
+        try
+        {
+            Assert.True(NetAddress.TryParse(null, "ALTERNATIVE", out var address));
+            Assert.Equal(Alternative.NetAddress, address);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = culture;
         }
     }
 

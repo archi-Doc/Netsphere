@@ -326,7 +326,7 @@ public class NetsphereObject : VisceralObjectBase<NetsphereObject>
         SymbolDisplayMiscellaneousOptions.EscapeKeywordIdentifiers);
 
     private static string ToPropertyDefinitionString(IPropertySymbol property, bool explicitImplementation = false)
-    {// The stub lives in Netsphere.Generated, so the type must be fully qualified and keep its nullable annotation.
+    {// The stub lives in another namespace, so the type must be fully qualified and keep its nullable annotation.
         var sb = new StringBuilder();
 
         var prefix = explicitImplementation ? string.Empty : "public ";
@@ -489,8 +489,11 @@ public class NetsphereObject : VisceralObjectBase<NetsphereObject>
             {
                 ssb.AppendLine($"NetHelper.SerializeNetResult(a1, out var owner);");
             }
-            else if (method.ParameterKind == ServiceMethod.PayloadKind.ByteArray ||
-                method.ParameterKind == ServiceMethod.PayloadKind.Memory ||
+            else if (method.ParameterKind == ServiceMethod.PayloadKind.ByteArray)
+            {// a1(byte[]) -> owner(RentMemory): an untracked view, because CreateFrom(byte[]) allocates a RentedArray handle for every call and throws for null. null becomes an empty view.
+                ssb.AppendLine($"var owner = Arc.Collections.BytePool.RentedMemory.CreateFrom((global::System.ReadOnlyMemory<byte>)a1);");
+            }
+            else if (method.ParameterKind == ServiceMethod.PayloadKind.Memory ||
                 method.ParameterKind == ServiceMethod.PayloadKind.ReadOnlyMemory)
             {// a1(Memory<byte>) -> owner(RentMemory)
                 ssb.AppendLine($"var owner = Arc.Collections.BytePool.RentedMemory.CreateFrom(a1);");
@@ -517,6 +520,20 @@ public class NetsphereObject : VisceralObjectBase<NetsphereObject>
 
             ssb.AppendLine();
             var scopeOwner = ssb.ScopeBrace("try");
+            if (method.ParameterKind == ServiceMethod.PayloadKind.Memory ||
+                method.ParameterKind == ServiceMethod.PayloadKind.ReadOnlyMemory)
+            {// CreateFrom() returns an empty view for memory that is not backed by an array (for example, a MemoryManager over native memory),
+             // so copy the bytes instead of sending an empty block. Inside the try block, so that the copy is returned even if reading the memory throws.
+             // Not for byte[]: a1 may be null there.
+                using (ssb.ScopeBrace("if (owner.Length != a1.Length)"))
+                {
+                    ssb.AppendLine("owner = Arc.Collections.BytePool.Default.Rent(a1.Length).AsMemory(0, a1.Length);");
+                    ssb.AppendLine("a1.Span.CopyTo(owner.Span);");
+                }
+
+                ssb.AppendLine();
+            }
+
             if (method.ReturnKind == ServiceMethod.PayloadKind.ReceiveStream)
             {
                 var cancellationToken = method.HasCancellationTokenParameter ? $", {NetsphereBody.ArgumentPrefix}{method.ParameterCount}" : string.Empty;
@@ -811,8 +828,8 @@ public class NetsphereObject : VisceralObjectBase<NetsphereObject>
         }
 
         if (method.ParameterKind == ServiceMethod.PayloadKind.NetResult)
-        {
-            using (var scopeDeserialize = ssb.ScopeBrace($"if (!NetHelper.TryDeserializeNetResult(context.RentMemory, out var value))"))
+        {// context.RentMemory(RentMemory) -> value(NetResult): the helper takes a span, and RentedMemory has no conversion to it.
+            using (var scopeDeserialize = ssb.ScopeBrace($"if (!NetHelper.TryDeserializeNetResult(context.RentMemory.Span, out var value))"))
             {
                 this.Generate_DeserializationFailed(ssb);
             }

@@ -17,7 +17,7 @@ public interface IReceiveStreamInternal
     /// </summary>
     /// <typeparam name="TReceive">The type of the block.</typeparam>
     /// <param name="cancellationToken">Cancels the read and abandons the stream.</param>
-    /// <returns>The result and the block. <see cref="NetResult.Completed"/> without a value means that the stream ended.</returns>
+    /// <returns>The result and the block, which is <see langword="null"/> with <see cref="NetResult.Success"/> if the sender sent <see langword="null"/>. <see cref="NetResult.Completed"/> without a value means that the stream ended.</returns>
     Task<NetResultAndValue<TReceive>> ReceiveBlock<TReceive>(CancellationToken cancellationToken = default);
 }
 
@@ -66,7 +66,7 @@ public readonly struct ReceiveStream<TResponse>
     /// Sends the response after the whole stream has been read.
     /// </summary>
     /// <param name="data">The response. If it is <see langword="null"/>, the client receives <see cref="NetResult.Success"/> without a value.</param>
-    /// <returns><see cref="NetResult.Success"/> if sending has started, or <see cref="NetResult.InvalidOperation"/> if the end of the stream has not been read yet.</returns>
+    /// <returns><see cref="NetResult.Success"/> if sending has started, <see cref="NetResult.InvalidOperation"/> if the end of the stream has not been read yet, or another error. A response that cannot be serialized or exceeds the block size limit is reported to the client as <see cref="NetResult.SerializationFailed"/> or <see cref="NetResult.BlockSizeLimit"/>.</returns>
     public NetResult SendAndDispose(TResponse data)
     {
         if (this.receiveStream.ReceiveTransmission.Mode != NetTransmissionMode.Disposed)
@@ -271,15 +271,15 @@ public class ReceiveStream : IReceiveStreamInternal // , IDisposable
                 return new(NetResult.DeserializationFailed);
             }
 
-            if (!TinyhandSerializer.TryDeserialize<TReceive>(memory.Span, out var value))
-            {
+            if (!NetHelper.Deserialize<TReceive>(memory, out var value))
+            {// Not TryDeserialize, which also fails for nil: a nil block is a valid null (SendBlock(null) writes it). The generated agent rejects it for a non-nullable parameter.
                 this.Dispose();
                 return new(NetResult.DeserializationFailed);
             }
 
             this.MaxStreamLength -= this.ReceivedLength;
             this.ReceivedLength = 0;
-            return new(NetResult.Success, value);
+            return new(NetResult.Success, value!);
         }
         finally
         {

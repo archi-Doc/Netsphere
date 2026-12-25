@@ -5,9 +5,11 @@ using Arc.Crypto;
 using Netsphere;
 using Netsphere.Crypto;
 using Xunit;
+using xUnitTest.NetsphereTest;
 
 namespace xUnitTest;
 
+[Collection(NetFixtureCollection.Name)] // RelayTest switches the validation of addresses off for a moment, for the whole process.
 public class NodeTest
 {
     [Fact]

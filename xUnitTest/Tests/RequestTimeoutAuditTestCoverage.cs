@@ -70,7 +70,7 @@ public class RequestTimeoutAuditTestCoverage
                 // The delay has passed: one datagram acknowledges the three transmissions.
                 server.AckMics = 0;
                 connections.AckQueue.ProcessSend(sender);
-                Assert.Null(server.AckQueue);
+                Assert.Equal(3, server.AckQueue!.Count); // They are acknowledged once more: see AckRepeatTest.
                 var queue = GetField<Queue<NetSender.Item>>(sender, "itemsIpv4");
                 Assert.True(queue.TryDequeue(out var item));
                 Assert.Empty(queue);

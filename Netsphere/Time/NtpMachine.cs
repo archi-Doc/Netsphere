@@ -59,16 +59,29 @@ public partial class NtpMachine : Machine
             return StateResult.Continue;
         }
 
-        this.ntpCorrection.LastCorrectedMics = Mics.GetUtcNow();
-        await this.ntpCorrection.Correct(this.CancellationToken).ConfigureAwait(false);
+        var startedMics = Mics.GetUtcNow();
+        var answered = await this.ntpCorrection.TryCorrect(this.CancellationToken).ConfigureAwait(false);
 
         var timeoffset = this.ntpCorrection.GetTimeOffset();
-        if (timeoffset.TimeoffsetCount == 0)
-        {
+        if (!answered || timeoffset.TimeoffsetCount == 0)
+        {// No server answered. This also holds while an older correction is in use: it stays in use, but it must not be reported as a new correction that is good for another hour.
+            if (!this.CancellationToken.IsCancellationRequested)
+            {// Once per entry: the state method runs repeatedly. Not on termination: a round that was canceled is not a failure of the servers.
+                this.logger.GetWriter(LogLevel.Warning)?.Write($"Safe-hold mode");
+            }
+
+            this.safeHoldInterval = this.DefaultInterval;
+            this.TimeUntilRun = this.DefaultInterval; // A manual run does not reset it, and the rest of an hour may be left.
             this.ChangeState(State.SafeHoldMode, false);
             return StateResult.Continue;
         }
 
+        if (this.CancellationToken.IsCancellationRequested)
+        {// The termination has canceled the round. The older correction stays in use, but it is not a new one: see below.
+            return StateResult.Continue;
+        }
+
+        this.ntpCorrection.LastCorrectedMics = startedMics; // Not by a round without an answer: an application that stores the correction and starts again would keep an older one for the rest of an hour.
         this.logger.GetWriter(LogLevel.Debug)?.Write($"Timeoffset {timeoffset.MeanTimeoffset} ms [{timeoffset.TimeoffsetCount}]");
         this.SetLoggerTimeOffset();
 
@@ -80,22 +93,29 @@ public partial class NtpMachine : Machine
     }
 
     /// <summary>
-    /// Waits until a server answers after all servers have failed.
+    /// Waits until a server answers after all servers have failed. The interval between the checks is doubled up to five minutes.
     /// </summary>
     /// <param name="parameter">The state parameter.</param>
     /// <returns>The state result.</returns>
     [StateMethod]
     protected async Task<StateResult> SafeHoldMode(StateParameter parameter)
     {
-        this.logger?.GetWriter(LogLevel.Warning)?.Write($"Safe-hold mode");
         if (await this.ntpCorrection.CheckConnection(this.CancellationToken).ConfigureAwait(false))
         {
+            this.logger.GetWriter(LogLevel.Information)?.Write($"Safe-hold mode ended");
             this.ntpCorrection.AddHostnames();
-            this.ntpCorrection.LastCorrectedMics = 0; // The failed attempt set it; otherwise Initial would skip correction for about an hour.
+            this.ntpCorrection.LastCorrectedMics = 0; // The mode can also be entered from outside while a correction is in use; otherwise Initial would skip correction for up to an hour.
+            this.safeHoldInterval = default;
+            this.TimeUntilRun = this.DefaultInterval; // A manual run does not reset it, and the rest of the backoff interval may be left.
             this.ChangeState(State.Initial);
             return StateResult.Continue;
         }
 
+        // An offline node would otherwise send a request (and write a log line) every five seconds without end.
+        // The comparison with the default interval covers a machine that entered this state in another way: an interval of zero would run it with each pass of the timer.
+        var next = this.safeHoldInterval < this.DefaultInterval ? this.DefaultInterval : this.safeHoldInterval * 2;
+        this.safeHoldInterval = next > MaxSafeHoldInterval ? MaxSafeHoldInterval : next;
+        this.TimeUntilRun = this.safeHoldInterval;
         return StateResult.Continue;
     }
 
@@ -105,6 +125,9 @@ public partial class NtpMachine : Machine
         LogUnit.SetTimestampOffset(NtpCorrection.ToSystemClockOffset(TimeSpan.FromMilliseconds(offset.MeanTimeoffset)));
     }
 
+    private static readonly TimeSpan MaxSafeHoldInterval = TimeSpan.FromMinutes(5);
+
     private ILogger<NtpMachine> logger;
     private NtpCorrection ntpCorrection;
+    private TimeSpan safeHoldInterval; // The time until the next check in safe-hold mode.
 }

@@ -30,7 +30,8 @@ internal partial class AckBuffer
 
     private readonly ConnectionTerminal connectionTerminal;
     private readonly ILogger logger;
-    private readonly Queue<int> burst = new();
+    private readonly Queue<int> burst = new(); // Always empty: it stands for a burst.
+    private readonly Queue<int> repeatedBurst = new(); // Always empty: it stands for a burst that the previous frame has acknowledged.
 
     private readonly Lock lockObject = new();
     private readonly Queue<Connection> connectionQueue = new();
@@ -61,8 +62,8 @@ internal partial class AckBuffer
             }
 
             var ackGene = receiveTransmission.AckGene;
-            if (ackGene is null)
-            {
+            if (ackGene is null || ackGene == this.repeatedBurst)
+            {// Also if the acknowledgement of an earlier datagram is only waiting to be repeated: each datagram gets its own one, which tells the sender whether its timeout is too short.
                 receiveTransmission.AckGene = this.burst;
                 ackQueue.Enqueue(new(receiveTransmission, this.burst));
             }
@@ -100,9 +101,10 @@ internal partial class AckBuffer
                 ackQueue.Enqueue(new(receiveTransmission, ackGene));
             }
 
-            if (ackGene != this.burst)
+            if (ackGene != this.burst && ackGene != this.repeatedBurst)
             {
                 ackGene.Enqueue(geneSerial);
+                connection.AckRepeat = true;
             }
         }
     }
@@ -168,13 +170,54 @@ internal partial class AckBuffer
                 {
                     this.connectionQueue.Dequeue();
                     ackQueue = connection.AckQueue!;
-                    foreach (var x in ackQueue)
-                    {
-                        x.ReceiveTransmission.AckGene = default;
+                    Queue<ReceiveTransmissionAndAckGene>? repeatQueue = default;
+                    if (connection.AckRepeat || ackQueue.Count > 1)
+                    {// The frame reports genes of a block or a stream. If it is lost and no further gene arrives, the sender learns nothing until its timeout, and then sends the genes again that have arrived.
+                        // So the state of these transmissions is reported once more after the delay, together with the genes that arrive until then.
+                        // The same applies to a frame that acknowledges several bursts: a single lost packet would look like the loss of all of them. A frame with one burst is not worth another one.
+                        this.freeAckQueue.TryDequeue(out repeatQueue); // Reuse the queued queue.
+                        repeatQueue ??= new();
                     }
 
-                    connection.AckMics = 0;
-                    connection.AckQueue = default;
+                    connection.AckRepeat = false;
+                    foreach (var x in ackQueue)
+                    {
+                        if (repeatQueue is not null && x.AckGene == this.burst)
+                        {
+                            x.ReceiveTransmission.AckGene = this.repeatedBurst;
+                            repeatQueue.Enqueue(new(x.ReceiveTransmission, this.repeatedBurst));
+                        }
+                        else if (repeatQueue is null || x.AckGene.Count == 0)
+                        {// Not reported once more: a burst that this frame repeats, a transmission that was discarded, and a transmission without a new gene, for which this frame is the repetition.
+                            // Otherwise every transmission would stay in the frames of the connection for as long as a gene of any transmission arrives.
+                            x.ReceiveTransmission.AckGene = default;
+                        }
+                        else
+                        {
+                            this.freeAckGene.TryDequeue(out var ackGene); // Reuse the queued queue.
+                            ackGene ??= new();
+                            x.ReceiveTransmission.AckGene = ackGene;
+                            repeatQueue.Enqueue(new(x.ReceiveTransmission, ackGene));
+                        }
+                    }
+
+                    if (repeatQueue is { Count: 0 })
+                    {// Nothing is reported once more.
+                        this.freeAckQueue.Enqueue(repeatQueue);
+                        repeatQueue = default;
+                    }
+
+                    if (repeatQueue is null)
+                    {
+                        connection.AckMics = 0;
+                        connection.AckQueue = default;
+                    }
+                    else
+                    {
+                        connection.AckMics = Mics.FastSystem + NetConstants.AckDelayMics;
+                        connection.AckQueue = repeatQueue;
+                        this.connectionQueue.Enqueue(connection);
+                    }
                 }
             }
 
@@ -212,9 +255,9 @@ NewPacket:
             }
 
             var ackGene = item.AckGene;
-            if (ackGene == this.burst)
+            if (ackGene == this.burst || ackGene == this.repeatedBurst)
             {// Burst
-                BitConverter.TryWriteBytes(span, (int)-1); // 4 bytes
+                BitConverter.TryWriteBytes(span, ackGene == this.burst ? AckFrame.Burst : AckFrame.RepeatedBurst); // 4 bytes
                 span = span.Slice(sizeof(int));
                 BitConverter.TryWriteBytes(span, item.ReceiveTransmission.TransmissionId); // 4 bytes
                 span = span.Slice(sizeof(uint));
@@ -258,7 +301,7 @@ NewPacket:
                         span = span.Slice(sizeof(int));
                         numberOfPairs++;
 
-                        if (rentArray is not null && span.Length < AckFrame.Margin)
+                        if (span.Length < AckFrame.Margin)
                         {// Send the packet when the remaining length falls below the margin.
                             BitConverter.TryWriteBytes(numberOfPairsSpan, numberOfPairs);
                             goto NewPacket;

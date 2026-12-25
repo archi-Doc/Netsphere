@@ -93,6 +93,27 @@ public class RequestFailureReviewTest
         AssertReleased(connection);
     }
 
+    [Theory]
+    [MemberData(nameof(Requests))]
+    public async Task ARequestThatWaitsForATransmissionEndsWithTheClosing(Request request)
+    {
+        for (var i = 0; i < 50; i++)
+        {
+            using var connection = this.CreateConnection(new() { MaxTransmissions = 1, TransmissionTimeout = TimeSpan.FromSeconds(30), });
+            using var occupied = connection.TryCreateSendTransmission();
+            Assert.NotNull(occupied);
+            var pending = Call(connection, request, 10, TestToken);
+            Assert.False(pending.IsCompleted);
+
+            // The connection is closed and opened again at once, usually before the request continues. The request has ended nevertheless, and not because the transmission was in use.
+            connection.ChangeStateInternal(Connection.State.Closed);
+            connection.CloseTransmissions();
+            connection.ChangeStateInternal(Connection.State.Open);
+            Assert.Equal(NetResult.Closed, await pending.WaitAsync(WaitLimit, TestToken));
+            AssertReleased(connection);
+        }
+    }
+
     [Fact]
     public async Task ACallbackReceivesTheReasonOfAFailedRequest()
     {

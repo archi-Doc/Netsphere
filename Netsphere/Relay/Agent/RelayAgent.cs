@@ -1,6 +1,7 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Netsphere.Core;
@@ -12,9 +13,13 @@ namespace Netsphere.Relay;
 /// </summary>
 public partial class RelayAgent
 {
+    internal const int MaxExchanges = 16_384; // An exchange uses two of the 65,535 relay ids. With at most half of them in use, a free id is found after two draws on average.
+    internal const int MaxSendItems = 4_096; // Datagrams that wait for the sender: about 80 ms of its capacity and the size of the packet pool. More are dropped like lost datagrams.
+
     private const long CleanIntervalMics = 10_000_000; // 10 seconds
     private const long UnrestrictedRetensionMics = 60_000_000; // 1 minute
     private const int EndPointCacheSize = 100;
+    private const int MaxGrantersWithoutCleanup = 8; // An endpoint with more granters is searched for expired grants, see EndPointItem.SetGranter().
 
     internal enum EndpointOperation
     {
@@ -40,7 +45,94 @@ public partial class RelayAgent
 
         public IPEndPoint? EndPoint { get; }
 
+        /// <summary>
+        /// Gets or sets when a grant was made or renewed for the last time by anyone, or zero if the endpoint is restricted.
+        /// </summary>
         public long UnrestrictedMics { get; internal set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether the grant is valid for every exchange. Only <see cref="GetEndPoint_NotThreadSafe"/> makes such a grant.
+        /// </summary>
+        public bool GrantedForAll { get; internal set; }
+
+        // The outer relay id of each exchange whose owner sent a packet to the endpoint, and when it did so for the last time.
+        // The id is stored instead of the exchange, so that the cache does not keep a removed exchange and its connection alive.
+        private Dictionary<RelayId, long>? granters;
+        private long granterCleanupMics; // When the expired grants were removed from the dictionary for the last time.
+
+        /// <summary>
+        /// Determines whether the owner of an exchange granted the endpoint within the retention time.
+        /// </summary>
+        /// <param name="outerRelayId">The outer relay id of the exchange.</param>
+        /// <param name="currentMics">The current time.</param>
+        /// <param name="renew"><see langword="true"/> to renew the grant if it is valid.</param>
+        /// <returns><see langword="true"/> if the endpoint may send to the exchange without restriction.</returns>
+        public bool IsGrantedBy(RelayId outerRelayId, long currentMics, bool renew)
+        {
+            if (this.granters is not { } granters)
+            {
+                return false;
+            }
+
+            ref var mics = ref CollectionsMarshal.GetValueRefOrNullRef(granters, outerRelayId);
+            if (Unsafe.IsNullRef(ref mics) || currentMics - mics > UnrestrictedRetensionMics)
+            {
+                return false;
+            }
+
+            if (renew)
+            {
+                mics = currentMics;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Records that the owner of an exchange granted the endpoint.
+        /// </summary>
+        /// <param name="outerRelayId">The outer relay id of the exchange.</param>
+        /// <param name="currentMics">The current time.</param>
+        public void SetGranter(RelayId outerRelayId, long currentMics)
+        {
+            var granters = this.granters;
+            if (granters is null)
+            {
+                this.granters = granters = new();
+                this.granterCleanupMics = currentMics;
+            }
+
+            ref var mics = ref CollectionsMarshal.GetValueRefOrAddDefault(granters, outerRelayId, out var exists);
+            mics = currentMics;
+            if (!exists && granters.Count > MaxGrantersWithoutCleanup && currentMics - this.granterCleanupMics > UnrestrictedRetensionMics)
+            {// Exchanges come and go, and each one that used the endpoint leaves its id here. The scan runs at most once per retention time, so it costs nothing per packet.
+                this.granterCleanupMics = currentMics;
+                foreach (var x in granters)
+                {
+                    if (currentMics - x.Value > UnrestrictedRetensionMics)
+                    {
+                        granters.Remove(x.Key); // Removing does not invalidate the enumerator.
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Removes the grant of an exchange.
+        /// </summary>
+        /// <param name="outerRelayId">The outer relay id of the exchange.</param>
+        public void RemoveGranter(RelayId outerRelayId)
+            => this.granters?.Remove(outerRelayId);
+
+        /// <summary>
+        /// Makes the endpoint restricted for every exchange.
+        /// </summary>
+        public void ClearGrants()
+        {
+            this.UnrestrictedMics = 0;
+            this.GrantedForAll = false;
+            this.granters = null;
+        }
     }
 
     internal RelayAgent(IRelayControl relayControl, NetTerminal netTerminal)
@@ -77,6 +169,13 @@ public partial class RelayAgent
 
     private long lastCleanMics;
     private bool stopped;
+
+    /// <summary>
+    /// Gets a value indicating whether the sender cannot keep up with the forwarded datagrams.<br/>
+    /// Without a limit the queue hides the overload from the end points: nothing is lost, the delay grows, and each waiting datagram keeps a packet buffer.
+    /// </summary>
+    private bool IsSendQueueFull
+        => this.sendItems.Count >= MaxSendItems; // using (this.items.LockObject.EnterScope()): no other thread enqueues, and only the sender dequeues, so reading the count is cheap.
 
     #endregion
 
@@ -125,8 +224,8 @@ public partial class RelayAgent
                 return RelayResult.DuplicateEndpoint;
             }
 
-            if (this.items.Count >= this.relayControl.MaxRelayExchanges)
-            {
+            if (this.items.Count >= Math.Min(this.relayControl.MaxRelayExchanges, MaxExchanges))
+            {// The second limit keeps relay ids free: the loops below would not end without one, and they hold the lock.
                 return RelayResult.RelayExchangeLimit;
             }
 
@@ -146,6 +245,14 @@ public partial class RelayAgent
                 {
                     break;
                 }
+            }
+
+            // An exchange that was removed within the last minute may have used the same outer relay id. The new exchange does not inherit its grants.
+            var endPointItem = this.endPointCache.LinkedListChain.First;
+            while (endPointItem is not null)
+            {
+                endPointItem.RemoveGranter(outerRelayId);
+                endPointItem = endPointItem.LinkedListLink.Next;
             }
 
             var exchange = new RelayExchange(this.relayControl, innerRelayId, outerRelayId, serverConnection, block);
@@ -380,6 +487,11 @@ public partial class RelayAgent
                         goto Exit;
                     }
 
+                    if (this.IsSendQueueFull)
+                    {// Dropped like a lost datagram, before it makes a grant or costs a relay point.
+                        goto Exit;
+                    }
+
                     MemoryMarshal.Write(span, exchange.OuterRelayId); // SourceRelayId
                     span = span.Slice(sizeof(RelayId));
                     MemoryMarshal.Write(span, relayHeader.NetAddress.RelayId); // DestinationRelayId
@@ -391,7 +503,7 @@ public partial class RelayAgent
 
                     // Close -> EndPointOperation.SetRestricted ?
 
-                    var ep2 = this.GetEndPointCore(relayHeader.NetAddress, operation);
+                    var ep2 = this.GetEndPointCore(relayHeader.NetAddress, operation, exchange); // The grant is valid for this exchange only.
                     if (ep2.EndPoint is not null && exchange.DecrementAndCheck())
                     {
                         decrypted.IncrementAndShare();
@@ -408,6 +520,11 @@ public partial class RelayAgent
             {// Not decrypted. Relay the packet to the next node.
                 if (exchange.OuterEndpoint.EndPoint is { } ep)
                 {// -> Outer relay
+                    if (this.IsSendQueueFull)
+                    {// Dropped like a lost datagram, before it costs a relay point.
+                        goto Exit;
+                    }
+
                     if (!exchange.DecrementAndCheck())
                     {
                         goto Exit;
@@ -437,6 +554,11 @@ public partial class RelayAgent
         }
         else
         {// OuterRelayId: Outer(Outer relay or unrestricted) -> Inner relay
+            if (this.IsSendQueueFull)
+            {// Dropped like a lost datagram, before it uses the interval of the unknown nodes, the time of the encryption, or a relay point.
+                goto Exit;
+            }
+
             if (exchange.OuterEndpoint.IsValid)
             {// Not outermost relay
                 if (exchange.OuterEndpoint.EndPointEquals(endpoint))
@@ -466,7 +588,9 @@ public partial class RelayAgent
             else
             {// Outermost relay
                 // Other (unrestricted or restricted)
-                var ep2 = this.GetEndPointCore(new(endpoint), EndpointOperation.Lookup); // Unknown senders must not fill the cache.
+                // Unknown senders must not fill the cache. A grant counts only for the exchange whose owner sent a packet to the sender:
+                // otherwise a node that one owner contacted could send without limit to every exchange of this relay, at the cost of their relay points.
+                var ep2 = this.GetEndPointCore(new(endpoint), EndpointOperation.Lookup, exchange);
                 if (!ep2.Unrestricted)
                 {// Restricted
                     if (exchange.RestrictedIntervalMics != 0 &&
@@ -519,7 +643,7 @@ AcceptIncoming:
                 var contentLength = span.Length;
 
                 // RelayHeader
-                var relayHeader = new RelayHeader(RandomVault.Default.NextUInt32(), new(endpoint));
+                var relayHeader = new RelayHeader(exchange.NewSalt(), new(endpoint)); // A counter: a random salt would repeat, and with it the nonces of both encryption layers (see RelaySalt).
                 MemoryMarshal.Write(sourceSpan, relayHeader);
 
                 source = source.Owner.AsMemory(offset, RelayHeader.RelayIdLength + RelayHeader.Length + contentLength);
@@ -600,8 +724,11 @@ Exit:
         }
     }
 
-    private (IPEndPoint? EndPoint, bool Unrestricted) GetEndPointCore(NetAddress netAddress, EndpointOperation operation)
+    private (IPEndPoint? EndPoint, bool Unrestricted) GetEndPointCore(NetAddress netAddress, EndpointOperation operation, RelayExchange? exchange = null)
     {// Caller holds items.LockObject, which is not reentrant.
+     // exchange: the exchange whose owner makes the grant (SetUnrestricted, Update), or to which the endpoint sends (Lookup).
+     // Without it (GetEndPoint_NotThreadSafe) a grant is made for all exchanges, and the grant of any exchange is reported.
+        var currentMics = Mics.FastSystem;
         netAddress = this.ToEndpointKey(netAddress);
         if (!this.endPointCache.NetAddressChain.TryGetValue(netAddress, out var item))
         {
@@ -618,10 +745,14 @@ Exit:
                 netAddress.TryCreateIpv4(ref endpoint);
             }
 
+            if (endpoint.EndPoint is null)
+            {// Nothing can be sent to or received from this address. It must not take the place of a real endpoint or hold a grant.
+                return (null, false);
+            }
+
             if (this.endPointCache.Count >= EndPointCacheSize)
             {// Make room by removing the endpoint that was not used for the longest time, but keep the endpoints that hold a grant:
              // restricted endpoints are added for anyone (replies to unknown senders), and a connection without its grant receives nothing anymore.
-                var currentMics = Mics.FastSystem;
                 var victim = this.endPointCache.LinkedListChain.First;
                 while (victim is not null && victim.UnrestrictedMics != 0 && currentMics - victim.UnrestrictedMics <= UnrestrictedRetensionMics)
                 {
@@ -653,24 +784,33 @@ Exit:
         if (operation == EndpointOperation.SetUnrestricted)
         {// Unrestricted
             unrestricted = true;
-            item.UnrestrictedMics = Mics.FastSystem;
+            item.UnrestrictedMics = currentMics;
+            if (exchange is null)
+            {// For every exchange
+                item.GrantedForAll = true;
+            }
+            else
+            {// For the exchange whose owner sent the packet
+                item.SetGranter(exchange.OuterRelayId, currentMics);
+            }
         }
         else if (operation == EndpointOperation.SetRestricted)
         {// Restricted
-            item.UnrestrictedMics = 0;
+            item.ClearGrants();
         }
-        else
-        {// None, Update
-            if (item.UnrestrictedMics == 0 || Mics.FastSystem - item.UnrestrictedMics > UnrestrictedRetensionMics)
-            {// Restricted
-                item.UnrestrictedMics = 0;
+        else if (item.UnrestrictedMics != 0)
+        {// None, Lookup, Update. An endpoint without a grant stays restricted.
+            var renew = operation == EndpointOperation.Update;
+            if (currentMics - item.UnrestrictedMics > UnrestrictedRetensionMics)
+            {// Restricted: the latest grant has expired, and the grants of the other exchanges are older.
+                item.ClearGrants();
             }
-            else
-            {// Unrestricted
+            else if (exchange is null || item.GrantedForAll || item.IsGrantedBy(exchange.OuterRelayId, currentMics, renew))
+            {// Unrestricted. An endpoint that only other exchanges granted stays restricted for this exchange, and the packets of this exchange do not renew the grants of the others.
                 unrestricted = true;
-                if (operation == EndpointOperation.Update)
+                if (renew)
                 {
-                    item.UnrestrictedMics = Mics.FastSystem;
+                    item.UnrestrictedMics = currentMics;
                 }
             }
         }

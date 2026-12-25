@@ -438,6 +438,7 @@ if (stream is not null)
 
 - `maxLength` is the maximum number of bytes and must not be negative. The actual stream can be shorter. The arguments of an upload count toward `MaxStreamLength`.
 - Finish a sent stream with `Complete` or `CompleteSendAndReceive`, or discard it with `Cancel`. After a failed or canceled `Send`, the stream has ended, and the peer receives `Canceled`.
+- If the service method ends before the stream, `Complete` returns its result, and a further `Send` returns `Canceled`.
 - Read a received stream until the result is `Completed`. `Receive` fills the whole buffer unless the stream ends. Any other result than `Success` means that the data is incomplete.
 - Await each `Send` and `Receive` before the next one. To abandon a received stream, cancel a `Receive`.
 - Do not pause sending for longer than 5 seconds (or `TransmissionTimeout` plus 1 second, if longer). A reader can pause for up to 60 seconds.
@@ -458,8 +459,8 @@ if (stream is not null)
 - Dispose the connection **once for each successful `Connect`**, even if several calls returned the same instance. It is closed with the last reference. `Close()` does the same as `Dispose()`.
 - An idle connection is closed after 5 seconds (`MinimumConnectionRetentionMics`). `Connect` opens it again, so call `Connect` for each group of operations instead of keeping a connection for a long time.
 - `Connect` creates a new connection if the server has not sent anything for `TransmissionTimeout` although requests were sent to it, for example because it was restarted. A connection that you keep is closed later, when the server has certainly released it.
-- A closed connection returns `Closed` for every operation, and `connection.CancellationToken` is canceled.
-- A connection executes up to 4 requests and streams at the same time (`MaxTransmissions`). Further requests wait in the order of their calls, and return `NoTransmission` after `TransmissionTimeout`.
+- A closed connection returns `Closed` for every operation, and `connection.CancellationToken` is canceled. Only a stream that the client was receiving can still be read: `Receive` returns the data that had arrived before the close, and then `Completed`, or `Closed` if the stream is incomplete.
+- A connection executes up to 4 requests and streams at the same time (`MaxTransmissions`). Further requests wait in the order of their calls, and return `NoTransmission` after `TransmissionTimeout`. Methods that open an upload or have a `ResponseChannel` do not wait: while all transmissions are in use, an upload returns `null`, and the channel receives `NoTransmission`, at once.
 - Call `unit.Terminate()` before the application ends. Afterwards `Connect` returns `null`.
 
 ### Timeouts and cancellation
@@ -557,7 +558,7 @@ The server sends its `NetBase.DefaultAgreement` to each client, so it determines
 | `MaxStreamLength` | 0 | Maximum length of a stream in bytes; `-1` removes the limit |
 | `StreamBufferSize` | 8 MiB | Data of a stream that can be in transit; a larger value helps on fast networks with a long delay |
 | `TransmissionTimeout` | 4 seconds | Maximum wait for an acknowledgment or a response; must be positive, up to 24 days |
-| `MinimumConnectionRetentionMics` | 5 seconds | Time after which an idle connection is closed, in microseconds |
+| `MinimumConnectionRetentionMics` | 5 seconds | Time after which an idle connection is closed, in microseconds; the server waits 2 seconds longer |
 | `EnableBidirectionalConnection` | `false` | Set when `ConnectBidirectionally` succeeded |
 
 To raise the limits of a single connection, add `INetServiceWithUpdateAgreement` to the service. The client requests the new limits with a signature, and the server decides:
@@ -594,6 +595,11 @@ A node is identified by its public key. RPC, blocks, and streams are encrypted a
 | Public key | `(e!...)` for nodes, `(s!...)` for signatures. `:` is accepted instead of `!`. | `EncryptionPublicKey.TryParse`, `SignaturePublicKey.TryParse` |
 | Secret key | `!!!...!!!(e!...)` | `SeedKey.TryParse`, `UnsafeToString` |
 
+Packets are authenticated, but the transport does not detect a datagram that is repeated or sent back to its sender. Someone who can read the datagrams and send from the address of the peer can use this, for example a node on the path or a relay:
+
+- A request can be executed again, with the identity that the client has set, once the server has forgotten its id. The server remembers it while the client may resend the request, and afterwards until 4,096 further requests of the connection have ended. Methods that change data should be idempotent or carry their own nonce.
+- On a [bidirectional connection](#bidirectional-connections), a node can receive its own request as a request of the peer. Do not enable a service for the calls of the peer that the node itself calls on that connection, for example with `connection.PrepareBidirectionalConnection().GetContext()`.
+
 ### Permanent node key
 
 ```csharp
@@ -622,9 +628,11 @@ if (!TransmissionContext.Current.AuthenticationTokenEquals(Keys.AuthorizedPublic
 }
 ```
 
-- A token is valid only for the connection for which it was signed. Call `SetAuthenticationToken` again for a new connection.
+- A token is valid only for one direction of the connection for which it was signed. Call `SetAuthenticationToken` again for a new connection.
+- On a [bidirectional connection](#bidirectional-connections), the server authenticates in the same way with the connection returned by `PrepareBidirectionalConnection()`. The server cannot present the token of the client as its own, and the client cannot present the token of the server.
 - A connection keeps its first identity. Another key returns `InvalidOperation`.
 - `CertificateToken<T>` combines any serializable data with a signature. Verify it with `connection.ValidateAndVerifyWithSalt(token)`, and compare `token.PublicKey` with the authorized key.
+- `connection.EmbryoSalt` is the same in both directions. If you bind a signature to it by hand (`seedKey.SignWithSalt(token, connection.EmbryoSalt)`, `token.ValidateAndVerify(connection.EmbryoSalt)`), the peer can present the token as its own, and on the opposite side of a bidirectional connection it does not match the methods above.
 
 ### Unsafe connections
 
@@ -688,7 +696,7 @@ if (terminal.IncomingCircuit.TryGetOutermostAddress(out var address))
 }
 ```
 
-A `CertificateRelayControl` provides up to 100 relays. Each relay ends after 100,000 forwarded packets or 5 minutes without use; the library keeps an incoming circuit in use. If a relay is lost, the whole circuit and its connections are closed. Implement `IRelayControl` for other rules.
+A `CertificateRelayControl` provides up to 100 relays. Each relay ends after 100,000 forwarded packets or 5 minutes without use; the library keeps an incoming circuit in use. If a relay is lost, the whole circuit and its connections are closed. Adding a relay to a circuit that already has relays also closes the connections that use the circuit, so build the whole circuit before you connect. Implement `IRelayControl` for other rules.
 
 ## Utilities
 
@@ -750,6 +758,7 @@ Copying a `RentedMemory` does not create another reference. Call `IncrementAndSh
 - A changed return type is not detected. Add a new method instead.
 - `[NetService(id)]` sets the service id, for example to resolve a conflict reported by the generator.
 - Build both sides with the same version of Netsphere.
+- A token that is signed or verified with the connection returned by `PrepareBidirectionalConnection()` is not accepted between a node of version 0.65.0 or earlier and a newer node.
 
 ## Results
 
@@ -762,7 +771,7 @@ Copying a `RentedMemory` does not create another reference. Call `IncrementAndSh
 | `UnknownError` | The service method threw an exception |
 | `Timeout` | No response in time, or no [responder](#blocks-and-responders); the server may have executed the request |
 | `Canceled` | Canceled by the token or by the peer |
-| `Closed` | The connection or terminal is closed; connect again |
+| `Closed` | The connection or terminal is closed; connect again. If it was closed while the request was in progress, the server may have executed the request |
 | `InvalidData` | Invalid data, for example a token whose signature is wrong |
 | `InvalidOperation` | Not allowed in the current state |
 | `InvalidEndpoint` | The address has no usable endpoint |
@@ -785,7 +794,7 @@ Service methods can return any of these values.
 | --- | --- |
 | `Connect` returns `null` | Address and public key, `EnableServer`, a fixed `Port`, firewall and NAT (UDP), and whether `Run` has completed |
 | `NoNetService`, or `default` from `Task<T>` | Whether the service was enabled before the client connected, and whether both sides use the same interface |
-| `StreamLengthLimit`, or `null` instead of a stream | `DefaultAgreement.MaxStreamLength` of the **server**, which is 0 by default |
+| `StreamLengthLimit`, or `null` instead of a stream | `DefaultAgreement.MaxStreamLength` of the **server**, which is 0 by default. For an upload also whether `MaxTransmissions` requests are running on the connection |
 | `Timeout` after 4 seconds | `DefaultAgreement.TransmissionTimeout` of the server |
 | `GetService` throws `InvalidOperationException` | Whether the interface has `[NetService]` and inherits `INetService`, and the messages of the source generator (`NSG...`) in the build output |
 | `EnableNetService` throws `InvalidOperationException` | Whether the implementation has `[NetObject]`, and its assembly was loaded before `Build()` |
@@ -808,6 +817,7 @@ dotnet test --project xUnitTest/xUnitTest.csproj -c Release
 | [Netsphere.Runner](https://github.com/archi-Doc/Netsphere/tree/main/Netsphere.Runner), [Netsphere.DataServer](https://github.com/archi-Doc/Netsphere/tree/main/Netsphere.DataServer) | Applications: remote restart of containers, and a file server |
 | [xUnitTest](https://github.com/archi-Doc/Netsphere/tree/main/xUnitTest) | Tests, which also show the use of [filters](https://github.com/archi-Doc/Netsphere/blob/main/xUnitTest/Services/IFilterTestService.cs), [streams](https://github.com/archi-Doc/Netsphere/blob/main/xUnitTest/Services/IStreamService.cs), and [relays](https://github.com/archi-Doc/Netsphere/blob/main/xUnitTest/Tests/RelayTest.cs) |
 | [tools/CoreBenchmarks](https://github.com/archi-Doc/Netsphere/tree/main/tools/CoreBenchmarks) | Microbenchmarks |
+| [tools/LinkBenchmarks](https://github.com/archi-Doc/Netsphere/tree/main/tools/LinkBenchmarks) | Measures how long transfers take over emulated links with a delay, losses, a limited rate, or interruptions |
 
 Collect the test coverage (the second command is for PowerShell):
 
@@ -826,6 +836,13 @@ Run the benchmarks separately from the tests, because both use the diagnostic te
 
 ```shell
 dotnet run --project tools/CoreBenchmarks/CoreBenchmarks.csproj -c Release -- artifacts/core-benchmark.json
+dotnet run --project tools/LinkBenchmarks/LinkBenchmarks.csproj -c Release -- -output artifacts/links.csv
+```
+
+The second one runs 79 scenarios in about 10 minutes. `-filter` selects them by a part of the name, `-repeat` runs them several times, and `-baseline` compares the results with the file of an earlier run. `-list true` shows the names, and `-help` all options:
+
+```shell
+dotnet run --project tools/LinkBenchmarks/LinkBenchmarks.csproj -c Release -- -filter loss2 -repeat 3 -baseline artifacts/links.csv
 ```
 
 Netsphere is licensed under the [MIT license](https://github.com/archi-Doc/Netsphere/blob/main/LICENSE).

@@ -7,6 +7,8 @@ namespace Netsphere.Packet;
 internal readonly struct AckFrame
 {// AckFrameCode
     public const int Margin = 32;
+    public const int Burst = -1; // Every negative number stands for a burst.
+    public const int RepeatedBurst = -2; // Instead of -1: the previous frame has acknowledged the burst, and no further packet of it has arrived since.
 
     public readonly FrameType FrameType; // 2 bytes
 

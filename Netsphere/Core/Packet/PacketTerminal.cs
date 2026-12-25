@@ -1,5 +1,6 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Netsphere.Core;
 using Netsphere.Relay;
@@ -50,9 +51,14 @@ public sealed partial class PacketTerminal
 
         public long SentMics { get; set; }
 
+        public long FirstSentMics { get; set; } // The send time of the first attempt, if the request was sent again with the same id.
+
         public int ResentCount { get; set; }
 
         public List<long>? EarlierSentMics { get; set; } // The send times of the attempts before the latest one, if each attempt has its own id (PacketId + attempt number).
+
+        public bool IsAttemptUnknown // The request was sent again with the same id, so a response does not tell which attempt it answers.
+            => this.ResentCount > 0 && this.EarlierSentMics is null;
 
         public void PreparePacketForRetry()
         {
@@ -100,7 +106,7 @@ public sealed partial class PacketTerminal
         this.logger = logger;
 
         this.RetransmissionTimeoutMics = NetConstants.DefaultRetransmissionTimeoutMics;
-        this.MaxResendCount = 2;
+        this.MaxResendCount = 3; // The last attempt leaves one interval before NetTerminal.PacketTransmissionTimeout ends the wait.
     }
 
     /// <summary>
@@ -113,8 +119,14 @@ public sealed partial class PacketTerminal
     /// </summary>
     public int MaxResendCount { get; set; }
 
+    internal const int UnknownRttMics = -1; // Reported to the handshake instead of a round-trip time that cannot be attributed to one attempt.
+    internal const int MaxQueuedFrames = 5_000; // Frames of the connections that may wait for sending (200 ms of their share). Further frames are dropped like lost datagrams.
+    internal const int FrameDestinationShare = 16; // A destination may use this fraction of the free space of the frame queue, so that the frames of one peer cannot fill it.
+    internal const int FrameDestinationSlots = 1 << 10; // Destinations are counted by their hash. Two destinations that share a slot share its limit.
+    internal const int FrameCapacityPerRound = NetConstants.SendCapacityPerRound / 2; // A peer decides how many frames are sent to it (a response to every knock, an acknowledgement of every small block), so they must not use the whole round.
     internal const int MaxQueuedReplies = 5_000; // Replies to other nodes that may wait for sending (about 200 ms of their share). Further replies are dropped like lost datagrams.
     internal const int ReplyCapacityPerRound = NetConstants.SendCapacityPerRound / 2; // The rest of a round stays available for acknowledgements and connections.
+    internal const int ReservedCapacityPerRound = NetConstants.SendCapacityPerRound / 5; // Frames and replies together leave this part of a round to the acknowledgements and the genes of the connections.
     internal static readonly int MaxPendingConnects = Math.Max(64, 16 * Environment.ProcessorCount); // Handshakes that may wait for the thread pool.
 
     private readonly NetBase netBase;
@@ -122,7 +134,11 @@ public sealed partial class PacketTerminal
     private readonly ILogger logger;
     private readonly Item.GoshujinClass items = new(); // Requests of this node
     private readonly Queue<NetSender.Item> frames = new(); // Frames of the connections (Ack, Close, Knock). Guarded by items.LockObject.
+    private readonly Queue<ushort> frameDestinations = new(); // The destination slot of each queued frame, in the same order. Guarded by items.LockObject.
+    private readonly ushort[] queuedFramesPerDestination = new ushort[FrameDestinationSlots]; // The number of queued frames for each destination slot. Guarded by items.LockObject.
     private readonly Queue<NetSender.Item> replies = new(); // Replies to the requests of other nodes. Guarded by items.LockObject.
+    private long queuedFrames; // The number of frames that have entered the queue so far. Guarded by items.LockObject.
+    private long sentFrames; // The number of frames that have left the queue so far. Guarded by items.LockObject.
     private bool stopped;
     private int maxRetryIds; // An upper bound of the number of retry ids that a pending request has used. Guarded by items.LockObject.
     private int pendingConnects; // Handshakes that wait for the thread pool or run on it.
@@ -161,7 +177,6 @@ public sealed partial class PacketTerminal
         span = span.Slice(sizeof(ushort));
 
         BitConverter.TryWriteBytes(span, packetId); // Id
-        span = span.Slice(sizeof(ulong));
 
         try
         {
@@ -193,11 +208,36 @@ public sealed partial class PacketTerminal
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <param name="endpointResolution">The endpoint resolution strategy.</param>
     /// <param name="incomingCircuit">true if the incoming circuit is used; otherwise, false.</param>
-    /// <returns>A task that represents the asynchronous operation. The task result contains the <see cref="NetResult"/>, the received packet value of type <typeparamref name="TReceive"/>, and the round-trip time in microseconds.</returns>
-    public async Task<(NetResult Result, TReceive? Value, int RttMics)> SendAndReceive<TSend, TReceive>(NetAddress netAddress, TSend packet, int relayNumber = 0, CancellationToken cancellationToken = default, EndpointResolution endpointResolution = EndpointResolution.PreferIpv6, bool incomingCircuit = false)
+    /// <returns>A task that represents the asynchronous operation. The task result contains the <see cref="NetResult"/>, the received packet value of type <typeparamref name="TReceive"/>, and the round-trip time in microseconds.<br/>
+    /// A request through a relay circuit or to a relay id keeps its packet id when it is sent again, so its response does not tell which attempt it answers. If such a request was sent again, the time since the first attempt is reported: it can be longer than the round trip, but it is never shorter.</returns>
+    public Task<(NetResult Result, TReceive? Value, int RttMics)> SendAndReceive<TSend, TReceive>(NetAddress netAddress, TSend packet, int relayNumber = 0, CancellationToken cancellationToken = default, EndpointResolution endpointResolution = EndpointResolution.PreferIpv6, bool incomingCircuit = false)
         where TSend : IPacket, ITinyhandSerializable<TSend>
         where TReceive : IPacket, ITinyhandSerializable<TReceive>
-    {
+        => this.SendAndReceiveCore<TSend, TReceive>(netAddress, packet, relayNumber, cancellationToken, endpointResolution, incomingCircuit, false);
+
+    internal static bool TrySelectAddressFamily(ref NetAddress netAddress, bool ipv4)
+    {// Keeps the IPv4 or the IPv6 address only. The result is the address of the endpoint that TryCreateIpv4() or TryCreateIpv6() creates, without creating it.
+        if (ipv4 ? !netAddress.IsValidIpv4 : !netAddress.IsValidIpv6)
+        {
+            return false;
+        }
+
+        netAddress = ipv4
+            ? new NetAddress(netAddress.RelayId, netAddress.Address4, 0, 0, netAddress.Port)
+            : new NetAddress(netAddress.RelayId, 0, netAddress.Address6A, netAddress.Address6B, netAddress.Port);
+        return true;
+    }
+
+    internal static int GetFrameDestination(IPEndPoint endPoint, RelayId relayId)
+        => endPoint.GetHashCode() ^ relayId; // The hash of the peer that receives a frame: its address and port, and the relay id if it is reached behind a relay.
+
+    internal static int GetFrameDestination(NetAddress address)
+        => HashCode.Combine(address.Address4, address.Address6A, address.Address6B, address.Port, address.RelayId); // Through a circuit, the datagrams of all connections go to the first relay, so the peer is the address behind it.
+
+    internal async Task<(NetResult Result, TReceive? Value, int RttMics)> SendAndReceiveCore<TSend, TReceive>(NetAddress netAddress, TSend packet, int relayNumber, CancellationToken cancellationToken, EndpointResolution endpointResolution, bool incomingCircuit, bool reportUnknownRtt)
+        where TSend : IPacket, ITinyhandSerializable<TSend>
+        where TReceive : IPacket, ITinyhandSerializable<TReceive>
+    {// reportUnknownRtt: if the request was sent again with the same packet id, RttMics is UnknownRttMics instead of the time since the first attempt. The handshake asks for it, because such a time must not become the first sample of a connection.
         if (!this.netTerminal.IsActive)
         {
             return (NetResult.Closed, default, 0);
@@ -242,7 +282,8 @@ public sealed partial class PacketTerminal
                 response.Return();
             }
 
-            return (NetResult.Success, receive, (int)response.Additional);
+            // The response has removed the item from the terminal, so its state does not change anymore.
+            return (NetResult.Success, receive, reportUnknownRtt && item.IsAttemptUnknown ? UnknownRttMics : (int)response.Additional);
         }
         catch (OperationCanceledException)
         {
@@ -330,6 +371,20 @@ public sealed partial class PacketTerminal
         }
     }*/
 
+    /// <summary>
+    /// Gets the number of the frame that was queued last. The frames are sent in this order.
+    /// </summary>
+    internal long LastFrameNumber => Volatile.Read(ref this.queuedFrames);
+
+    /// <summary>
+    /// Determines whether a frame has left the queue.
+    /// </summary>
+    /// <param name="frameNumber">The number of the frame (<see cref="LastFrameNumber"/>). 0 stands for no frame.</param>
+    /// <returns><see langword="true"/> if the frame and the frames before it have been sent.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool IsFrameSent(long frameNumber)
+        => Volatile.Read(ref this.sentFrames) >= frameNumber;
+
     internal void ProcessSend(NetSender netSender)
     {
         using (this.items.LockObject.EnterScope())
@@ -339,7 +394,8 @@ public sealed partial class PacketTerminal
                 this.maxRetryIds = 0;
             }
 
-            while (this.frames.Count > 0)
+            // The frames of the connections are sent first, but they use a part of the round only: a peer that makes this node send frames must not take the capacity of everything else.
+            for (var i = 0; i < FrameCapacityPerRound && this.frames.Count > 0; i++)
             {
                 if (!netSender.CanSend)
                 {
@@ -347,6 +403,8 @@ public sealed partial class PacketTerminal
                 }
 
                 var frame = this.frames.Dequeue();
+                this.queuedFramesPerDestination[this.frameDestinations.Dequeue()]--;
+                Volatile.Write(ref this.sentFrames, this.sentFrames + 1);
                 netSender.Send_NotThreadSafe(frame.EndPoint, frame.MemoryOwner); // Moved
             }
 
@@ -402,6 +460,11 @@ public sealed partial class PacketTerminal
                     BitConverter.TryWriteBytes(span.Slice(RelayHeader.RelayIdLength + 6), newPacketId);
                     BitConverter.TryWriteBytes(span.Slice(RelayHeader.RelayIdLength), (uint)XxHash3.Hash64(span.Slice(RelayHeader.RelayIdLength + 4)));
                 }
+                else if (item.ResentCount == 0)
+                {// The same datagram is sent again (its id is inside the relay encryption, or it is addressed to a relay id), so a response will not tell which attempt it answers.
+                    // Keep the time of the first attempt: measured from it, the round-trip time is never too short.
+                    item.FirstSentMics = item.SentMics;
+                }
 
                 netSender.Send_NotThreadSafe(item.EndPoint, item.MemoryOwner.IncrementAndShare());
                 item.SentMics = Mics.FastSystem;
@@ -410,7 +473,9 @@ public sealed partial class PacketTerminal
             }
 
             // Replies to other nodes are sent last and use a part of the round only, so that a flood of requests cannot take the capacity of the acknowledgements and the connections.
-            for (var i = 0; i < ReplyCapacityPerRound && netSender.CanSend && this.replies.TryDequeue(out var reply); i++)
+            // The frames above have their own part. The replies stop where both parts together would use the reserved capacity.
+            var replyLimit = netSender.SendCapacity - ReservedCapacityPerRound;
+            for (var i = 0; i < ReplyCapacityPerRound && netSender.SendCount < replyLimit && this.replies.TryDequeue(out var reply); i++)
             {
                 netSender.Send_NotThreadSafe(reply.EndPoint, reply.MemoryOwner); // Moved
             }
@@ -611,6 +676,11 @@ public sealed partial class PacketTerminal
 
                     // The round-trip time is measured from the attempt that the response answers.
                     sentMics = earlierSentMics is not null && attempt < earlierSentMics.Count ? earlierSentMics[attempt] : item.SentMics;
+                    if (item.IsAttemptUnknown)
+                    {// The attempts share one id, so the answered attempt is unknown. Measured from the first one, the time is never shorter than the real round trip.
+                        sentMics = item.FirstSentMics;
+                    }
+
                     item.Remove();
                 }
             }
@@ -629,9 +699,6 @@ public sealed partial class PacketTerminal
                     response.Return();
                 }
             }
-        }
-        else
-        {
         }
     }
 
@@ -691,11 +758,12 @@ public sealed partial class PacketTerminal
             return NetResult.InvalidEndpoint;
         }
 
-        return this.AddWithoutResponse(endpoint.EndPoint, dataToBeMoved, true);
+        return this.AddWithoutResponse(endpoint.EndPoint, dataToBeMoved, true, 0);
     }
 
     internal unsafe NetResult SendPacketWithoutRelay(NetEndpoint endpoint, BytePool.RentedMemory dataToBeMoved, TaskCompletionSource<NetResponse>? responseTcs, bool isReply = true)
-    {// isReply: a packet without a response is a reply to another node, which is sent after everything else and may be dropped. The frames of a connection (Ack, Close, Knock) are not.
+    {// isReply: a packet without a response is a reply to another node, which is sent after everything else. Otherwise it is a frame of a connection (Ack, Close, Knock), which is sent first.
+        // Both kinds have a limited queue and a limited part of a round. Beyond that, a packet is dropped like a lost datagram.
         var length = dataToBeMoved.Span.Length;
         if (length < PacketHeader.Length ||
             length > NetConstants.MaxPacketLength)
@@ -717,7 +785,7 @@ public sealed partial class PacketTerminal
         BitConverter.TryWriteBytes(span, endpoint.RelayId); // DestinationRelayId
         if (responseTcs is null)
         {
-            return this.AddWithoutResponse(endpoint.EndPoint, dataToBeMoved, isReply);
+            return this.AddWithoutResponse(endpoint.EndPoint, dataToBeMoved, isReply, isReply ? 0 : GetFrameDestination(endpoint.EndPoint, endpoint.RelayId));
         }
 
         var packetId = BitConverter.ToUInt64(dataToBeMoved.Span.Slice(RelayHeader.RelayIdLength + 6)); // PacketId
@@ -746,6 +814,9 @@ public sealed partial class PacketTerminal
             pending = this.items.ToArray();
             this.items.ClearAll();
             NetSender.ReturnQueuedMemory(this.frames);
+            this.frameDestinations.Clear();
+            Array.Clear(this.queuedFramesPerDestination);
+            Volatile.Write(ref this.sentFrames, this.queuedFrames);
             NetSender.ReturnQueuedMemory(this.replies);
         }
 
@@ -806,20 +877,12 @@ public sealed partial class PacketTerminal
             if (relayNumber > 0 && netAddress != NetAddress.Relay &&
                 endpointResolution is EndpointResolution.Ipv4 or EndpointResolution.Ipv6)
             {// Encode an explicit family without relying on this host's reachability of the destination.
-                NetEndpoint destination = default;
-                var resolved = endpointResolution switch
-                {
-                    EndpointResolution.Ipv4 => netAddress.TryCreateIpv4(ref destination),
-                    EndpointResolution.Ipv6 => netAddress.TryCreateIpv6(ref destination),
-                    _ => false,
-                };
-                if (!resolved)
+                // The address of the other family is removed from the address itself: an endpoint created only for that would be allocated for every frame of a relayed connection.
+                if (!TrySelectAddressFamily(ref netAddress, endpointResolution == EndpointResolution.Ipv4))
                 {
                     dataToBeMoved.Return();
                     return NetResult.NoNetwork;
                 }
-
-                netAddress = new NetAddress(destination);
             }
 
             if (!circuit.RelayKey.TryEncrypt(relayNumber, netAddress, dataToBeMoved.Span, out var encrypted, out endpoint))
@@ -839,8 +902,9 @@ public sealed partial class PacketTerminal
         }
 
         if (responseTcs is null)
-        {
-            return this.AddWithoutResponse(endpoint.EndPoint, dataToBeMoved, false);
+        {// A frame of a connection. With relays, endpoint is the first relay of the circuit, and the frame is counted for the address behind the circuit.
+            var destination = relayNumber == 0 ? GetFrameDestination(endpoint.EndPoint, endpoint.RelayId) : GetFrameDestination(netAddress);
+            return this.AddWithoutResponse(endpoint.EndPoint, dataToBeMoved, false, destination);
         }
 
         item = new Item(endpoint.EndPoint, packetId, dataToBeMoved, responseTcs, expectedResponseType, relayNumber == 0 ? endpoint : null);
@@ -877,8 +941,8 @@ public sealed partial class PacketTerminal
         return NetResult.Success;
     }
 
-    private NetResult AddWithoutResponse(IPEndPoint endPoint, BytePool.RentedMemory dataToBeMoved, bool isReply)
-    {
+    private NetResult AddWithoutResponse(IPEndPoint endPoint, BytePool.RentedMemory dataToBeMoved, bool isReply, int destination)
+    {// destination: the hash of the destination of a frame. It is not used for a reply.
         NetResult result;
         using (this.items.LockObject.EnterScope())
         {
@@ -888,8 +952,20 @@ public sealed partial class PacketTerminal
             }
             else if (!isReply)
             {
-                this.frames.Enqueue(new(endPoint, dataToBeMoved));
-                return NetResult.Success;
+                // A peer decides how many frames are created for it (a response to every knock, an acknowledgement of every small block).
+                // A destination may therefore use a part of the free space only: its frames cannot fill the queue, and the frames of the other connections are still accepted and do not wait long behind them.
+                var slot = (ushort)(destination & (FrameDestinationSlots - 1));
+                if (this.queuedFramesPerDestination[slot] < (MaxQueuedFrames - this.frames.Count) / FrameDestinationShare)
+                {
+                    this.queuedFramesPerDestination[slot]++;
+                    Volatile.Write(ref this.queuedFrames, this.queuedFrames + 1);
+                    this.frameDestinations.Enqueue(slot);
+                    this.frames.Enqueue(new(endPoint, dataToBeMoved));
+                    return NetResult.Success;
+                }
+
+                // Too many frames are waiting. The frame is dropped like a lost datagram: the peer sends its gene or its knock again, and a connection whose close frame is lost ends by its timeout.
+                result = NetResult.InvalidOperation;
             }
             else if (this.replies.Count < MaxQueuedReplies)
             {

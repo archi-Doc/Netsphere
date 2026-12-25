@@ -90,6 +90,13 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
     [Key(4)]
     public readonly ulong Address6B; // 8 bytes
 
+    private const int EndPointCacheBits = 8; // 256 endpoints per address family. Two addresses that share a slot replace each other.
+
+    // The endpoints that TryCreateIpv4() and TryCreateIpv6() created last, at the index that is computed from the address and the port.
+    // An endpoint is stored after it is complete and never modified afterward, so every thread can use it without a lock.
+    private static readonly IPEndPoint?[] Ipv4EndPointCache = new IPEndPoint?[1 << EndPointCacheBits];
+    private static readonly IPEndPoint?[] Ipv6EndPointCache = new IPEndPoint?[1 << EndPointCacheBits];
+
     /// <summary>
     /// Initializes a new instance of the <see cref="NetAddress"/> struct. It has the specified values.
     /// </summary>
@@ -331,9 +338,8 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
     /// <returns><see langword="true"/> if the text is valid and <see cref="Validate()"/> accepts the address.</returns>
     public static bool TryParse(ILogger? logger, string source, [MaybeNullWhen(false)] out NetAddress address)
     {
-        address = default;
         // read = 0;
-        if (string.Compare(source, Alternative.Name, true) == 0)
+        if (string.Equals(source, Alternative.Name, StringComparison.OrdinalIgnoreCase))
         {
             address = Alternative.NetAddress;
             // read = Alternative.Name.Length;
@@ -646,9 +652,9 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
     /// <summary>
     /// Creates the IPv4 endpoint.
     /// </summary>
-    /// <param name="endPoint">The endpoint.</param>
+    /// <param name="endPoint">The endpoint. Its <see cref="IPEndPoint"/> can be shared with other callers and with the connections of the library, and must not be modified.</param>
     /// <returns><see langword="false"/> if there is no IPv4 address.</returns>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    /// <remarks>The <see cref="IPEndPoint"/> of a recently converted address is reused, so that repeated calls for an address do not allocate memory.</remarks>
     public bool TryCreateIpv4(ref NetEndpoint endPoint)
     {
         if (!this.IsValidIpv4)
@@ -656,16 +662,27 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
             return false;
         }
 
-        endPoint = new(this.RelayId, new(this.Address4, this.Port));
+        // Every connection attempt and every request without a connection converts its address, mostly one that was converted before.
+        ref var slot = ref Ipv4EndPointCache[(int)(unchecked((this.Address4 ^ this.Port) * 2654435761u) >> (32 - EndPointCacheBits))];
+        var ipEndPoint = Volatile.Read(ref slot);
+        if (ipEndPoint is null ||
+            ipEndPoint.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
+            !this.Equals(ipEndPoint))
+        {// Not cached, another address in this slot, or an instance that a caller modified.
+            ipEndPoint = new(this.Address4, this.Port);
+            Volatile.Write(ref slot, ipEndPoint); // A concurrent call can store another instance. Each call still returns an endpoint of its own address.
+        }
+
+        endPoint = new(this.RelayId, ipEndPoint);
         return true;
     }
 
     /// <summary>
     /// Creates the IPv6 endpoint.
     /// </summary>
-    /// <param name="endPoint">The endpoint.</param>
+    /// <param name="endPoint">The endpoint. Its <see cref="IPEndPoint"/> can be shared with other callers and with the connections of the library, and must not be modified.</param>
     /// <returns><see langword="false"/> if there is no IPv6 address.</returns>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    /// <remarks>The <see cref="IPEndPoint"/> of a recently converted address is reused, so that repeated calls for an address do not allocate memory.</remarks>
     public bool TryCreateIpv6(ref NetEndpoint endPoint)
     {
         if (!this.IsValidIpv6)
@@ -673,11 +690,22 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
             return false;
         }
 
-        Span<byte> ipv6byte = stackalloc byte[16];
-        BitConverter.TryWriteBytes(ipv6byte, this.Address6A);
-        BitConverter.TryWriteBytes(ipv6byte.Slice(sizeof(ulong)), this.Address6B);
-        var ipv6 = new IPAddress(ipv6byte);
-        endPoint = new(this.RelayId, new(ipv6, this.Port));
+        ref var slot = ref Ipv6EndPointCache[(int)(unchecked((this.Address6A ^ (this.Address6B * 0x9E3779B97F4A7C15ul) ^ this.Port) * 0x9E3779B97F4A7C15ul) >> (64 - EndPointCacheBits))];
+        var ipEndPoint = Volatile.Read(ref slot);
+        if (ipEndPoint is null ||
+            ipEndPoint.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6 ||
+            !this.Equals(ipEndPoint) ||
+            HasScopeId(ipEndPoint.Address))
+        {// Not cached, another address in this slot, or an instance that a caller modified.
+            Span<byte> ipv6byte = stackalloc byte[16];
+            BitConverter.TryWriteBytes(ipv6byte, this.Address6A);
+            BitConverter.TryWriteBytes(ipv6byte.Slice(sizeof(ulong)), this.Address6B);
+            var ipv6 = new IPAddress(ipv6byte);
+            ipEndPoint = new(ipv6, this.Port);
+            Volatile.Write(ref slot, ipEndPoint); // A concurrent call can store another instance. Each call still returns an endpoint of its own address.
+        }
+
+        endPoint = new(this.RelayId, ipEndPoint);
         return true;
     }
 
@@ -768,11 +796,6 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
     private static bool TryParseRelayId(ref ReadOnlySpan<char> source, out RelayId relayId)
     {// 123:1.2.3.4:456, 1.2.3.4:456, []
         relayId = 0;
-        if (source.Length == 0)
-        {
-            return false;
-        }
-
         var i = 0;
         for (; i < source.Length; i++)
         {
@@ -826,11 +849,7 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         }
 
         Span<byte> span = stackalloc byte[4];
-        if (!ipAddress.TryWriteBytes(span, out _))
-        {
-            return false;
-        }
-
+        ipAddress.TryWriteBytes(span, out _);
         address4 = BitConverter.ToUInt32(span);
 
         int digitCount;
@@ -916,11 +935,7 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         }
 
         Span<byte> span = stackalloc byte[16];
-        if (!ipAddress.TryWriteBytes(span, out _))
-        {
-            return false;
-        }
-
+        ipAddress.TryWriteBytes(span, out _);
         address6a = BitConverter.ToUInt64(span);
         span = span.Slice(sizeof(ulong));
         address6b = BitConverter.ToUInt64(span);
@@ -1099,11 +1114,7 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
     private static bool IsPrivateOrLocalLoopbackAddressIPv4(uint address4)
     {
         Span<byte> address = stackalloc byte[4];
-        if (!BitConverter.TryWriteBytes(address, address4))
-        {
-            return false;
-        }
-
+        BitConverter.TryWriteBytes(address, address4);
         if (address[0] == 10 || address[0] == 127)
         {// Private network, loopback addresses.
             return true;
@@ -1131,6 +1142,11 @@ public readonly partial record struct NetAddress : IStringConvertible<NetAddress
         }
 
         return false;
+    }
+
+    private static bool HasScopeId(IPAddress ipAddress)
+    {// The endpoints of this struct have no scope id. The scope id of an IPv4 address cannot be read: the property throws an exception.
+        return ipAddress.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && ipAddress.ScopeId != 0;
     }
 
     private bool IsPrivateOrLocalLoopbackAddressIPv6()

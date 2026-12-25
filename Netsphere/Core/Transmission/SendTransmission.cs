@@ -105,6 +105,8 @@ internal sealed partial class SendTransmission : IDisposable
     private SendGene.GoshujinClass? genes; // Multiple genes
     private int sendGeneSerial;
     private StreamSignal? writerSignal;
+    private bool knockAnswered; // Whether the peer has answered since the stream writer last knocked.
+    private bool answered; // Whether the response to this request has started: the peer has received every gene, also those whose acknowledgement has not arrived yet.
 
     #endregion
 
@@ -137,14 +139,14 @@ internal sealed partial class SendTransmission : IDisposable
 
         this.Mode = NetTransmissionMode.Disposed;
         this.writerSignal?.Close();
-        this.gene0?.Dispose(false);
-        this.gene1?.Dispose(false);
-        this.gene2?.Dispose(false);
+        this.gene0?.Dispose(false, this.answered);
+        this.gene1?.Dispose(false, this.answered);
+        this.gene2?.Dispose(false, this.answered);
         if (this.genes is not null)
         {
             foreach (var x in this.genes)
             {
-                x.DisposeMemory();
+                x.DisposeMemory(this.answered);
             }
 
             this.genes = default; // this.genes.Clear();
@@ -488,16 +490,26 @@ internal sealed partial class SendTransmission : IDisposable
         }
     }
 
-    internal void ProcessReceive_AckBurst()
-    {
+    /// <summary>
+    /// Determines whether a gene that waits for its acknowledgement longer than the timeout counts as a lost packet.
+    /// </summary>
+    /// <param name="gene">The gene.</param>
+    /// <returns><see langword="false"/> for all but one gene of a burst: the peer acknowledges a burst as a whole, so a single lost packet makes every gene wait.</returns>
+    internal bool CountsAsLost(SendGene gene)
+        => this.Mode != NetTransmissionMode.Burst || ReferenceEquals(gene, this.gene0 ?? this.gene1 ?? this.gene2);
+
+    internal bool ProcessReceive_AckBurst()
+    {// Returns true if the burst is a single gene that was sent again: another acknowledgement of it shows that the first datagram had arrived.
         using (this.lockObject.EnterScope())
         {
             if (this.Mode != NetTransmissionMode.Burst)
             {
-                return;
+                return false;
             }
 
+            var resent = this.GeneSerialMax == 1 && this.gene0 is { SendCount: > 1 };
             this.ProcessReceive_AckBurstInternal();
+            return resent;
         }
     }
 
@@ -565,10 +577,19 @@ internal sealed partial class SendTransmission : IDisposable
                 return;
             }
 
-            if (maxReceivePosition == 0 && successiveReceivedPosition == 0 && numberOfPairs == 0 &&
-                this.Mode != NetTransmissionMode.Stream)
-            {// The receiver has discarded the transmission before it received anything: this frame acknowledges nothing. A stream that is still written is canceled by the closed window instead.
-                this.DiscardedByReceiver();
+            if (maxReceivePosition == 0 && successiveReceivedPosition == 0 && numberOfPairs == 0)
+            {// The receiver has discarded the transmission before it received anything: this frame acknowledges nothing.
+                if (this.Mode == NetTransmissionMode.Stream)
+                {// The next operation of the writer is canceled by the closed window. It can be late, and the genes would keep the window of the connection full until then.
+                    this.MaxReceivePosition = 0;
+                    this.ReleaseGenes();
+                    this.SignalWriter();
+                }
+                else
+                {
+                    this.DiscardedByReceiver();
+                }
+
                 return;
             }
 
@@ -703,11 +724,17 @@ internal sealed partial class SendTransmission : IDisposable
             else if (this.Mode == NetTransmissionMode.StreamCompleted)
             {
                 completeFlag = this.genes.GeneSerialListChain.StartPosition >= this.GeneSerialMax;
+                if (!completeFlag && maxReceivePosition == 0 && this.Connection.IsServer)
+                {// The reader of the response gave up: its transmission acknowledges every gene without keeping it, and the rest of the stream would be sent for nothing.
+                    // A request (client side) is still sent to the end, because the server may respond without reading it.
+                    this.DiscardedByReceiver();
+                    return;
+                }
             }
 
-            if (lossPosition >= 0 && this.genes?.GeneSerialListChain is { } c)
+            if (lossPosition >= 0)
             {// Loss detected
-                var startPosition = c.StartPosition;
+                var startPosition = chain.StartPosition;
 
                 if (NetConstants.LogLowLevelNet)
                 {
@@ -717,9 +744,9 @@ internal sealed partial class SendTransmission : IDisposable
                 // The genes above a gap were sent after the gene in the gap, as long as that gene was sent once.
                 // A resent gene is lost again only if a gene that was sent after it has been acknowledged: every acknowledgement repeats the ranges above the gap, and those genes are older than the resent one.
                 var resentLimit = proofMics - (this.Connection.MinimumRtt >> 2);
-                for (int i = startPosition, end = Math.Min(lossPosition, c.EndPosition); i < end; i++)
+                for (int i = startPosition, end = Math.Min(lossPosition, chain.EndPosition); i < end; i++)
                 {
-                    if (c.GetOrDefault(i) is { } gene)
+                    if (chain.GetOrDefault(i) is { } gene)
                     {
                         using (gene.CongestionControl.SyncObject.EnterScope())
                         {// The state and the time are changed under this lock when the gene is sent.
@@ -774,6 +801,11 @@ internal sealed partial class SendTransmission : IDisposable
         {
             if (maxReceivePosition >= 0 && (this.Mode == NetTransmissionMode.Stream || this.Mode == NetTransmissionMode.StreamCompleted))
             {
+                if (maxReceivePosition > 0)
+                {
+                    Volatile.Write(ref this.knockAnswered, true);
+                }
+
                 this.UpdateReceiveWindow(maxReceivePosition);
                 this.SignalWriter();
                 return maxReceivePosition > 0;
@@ -783,21 +815,77 @@ internal sealed partial class SendTransmission : IDisposable
         }
     }
 
-    internal void ProcessReceive_Response()
+    internal bool ProcessReceive_Response()
     {// using (SendTransmissions.lockObject.EnterScope())
         // The response shows that the request has arrived, although its acknowledgement may come later, after this transmission has been released.
-        // Like an acknowledgement, it ends the backoff only for genes that were sent once, and it is not a round-trip sample, because it includes the time of the handler.
+        // Like an acknowledgement it ends the backoff, but it is not a round-trip sample, because it includes the time of the handler.
+        // Returns true if the request is a single gene that was sent again: the acknowledgements that arrive after it has been released show whether the peer received it twice.
+        var resent = false;
         using (this.lockObject.EnterScope())
         {
-            if (this.Mode == NetTransmissionMode.Burst && (this.gene0 ?? this.gene1 ?? this.gene2) is not null &&
-                SentOnce(this.gene0) && SentOnce(this.gene1) && SentOnce(this.gene2))
+            // The caller releases the request with the response, which often arrives before the acknowledgement: the peer delays the latter if the agreement allows many transmissions.
+            // The genes are counted as delivered then. Otherwise the window would hardly grow, and the few losses would look like a high ratio. The response to a stream can start before its end.
+            this.answered = this.Mode is NetTransmissionMode.Burst or NetTransmissionMode.Block;
+            if (this.Mode == NetTransmissionMode.Burst && (this.gene0 ?? this.gene1 ?? this.gene2) is not null)
             {
-                this.Connection.ResetTaichi();
+                var sendCount = 0;
+                var sentMics = 0L;
+                if (Sent(this.gene0) && Sent(this.gene1) && Sent(this.gene2))
+                {
+                    this.Connection.ProcessAcknowledged(sendCount, sentMics, false);
+                    resent = sendCount > 1 && this.GeneSerialMax == 1;
+                }
+
+                bool Sent(SendGene? gene)
+                {
+                    if (gene is not null)
+                    {
+                        if (gene.SendCount == 0)
+                        {
+                            return false;
+                        }
+
+                        sendCount = Math.Max(sendCount, gene.SendCount);
+                        sentMics = Math.Max(sentMics, gene.SentMics);
+                    }
+
+                    return true;
+                }
             }
         }
 
-        static bool SentOnce(SendGene? gene)
-            => gene is null || gene.CurrentState == SendGene.State.Sent;
+        return resent;
+    }
+
+    internal void ProcessReceive_RepeatedRequest()
+    {// using (SendTransmissions.lockObject.EnterScope())
+        // The client has sent the request again, so it had not received this response then.
+        // A gene that was sent more than a round trip before would have arrived by that time: it is lost, and it is sent again without waiting for the timeout.
+        // A later gene may still be on its way (the request was sent again before the response left, or the network delivered the request twice).
+        using (this.lockObject.EnterScope())
+        {
+            if (this.Mode == NetTransmissionMode.Burst)
+            {
+                var limitMics = Mics.FastSystem - this.Connection.SmoothedRtt;
+                LossDetected(this.gene0, limitMics);
+                LossDetected(this.gene1, limitMics);
+                LossDetected(this.gene2, limitMics);
+            }
+        }
+
+        static void LossDetected(SendGene? gene, long limitMics)
+        {
+            if (gene is not null)
+            {
+                using (gene.CongestionControl.SyncObject.EnterScope())
+                {// The time is changed under this lock when the gene is sent again.
+                    if (gene.SentMics < limitMics)
+                    {
+                        gene.CongestionControl.LossDetected(gene);
+                    }
+                }
+            }
+        }
     }
 
     private void AcknowledgeGene(SendGene gene, ref int maxRtt, ref long proofMics)
@@ -810,6 +898,7 @@ internal sealed partial class SendTransmission : IDisposable
             proofMics = sentMics;
         }
 
+        var resent = gene.SendCount > 1;
         if (gene.Dispose(true) is { } rtt)
         {// Exclude resent genes as they do not allow for accurate RTT measurement.
             this.Connection.AddRtt(rtt);
@@ -817,6 +906,15 @@ internal sealed partial class SendTransmission : IDisposable
             if (rtt > maxRtt)
             {
                 maxRtt = rtt;
+            }
+        }
+        else if (resent)
+        {// Whichever datagram of a resent gene was acknowledged, its round trip took at least the time since the last one, so the timeout must not be shorter.
+            // Otherwise, after the delay of the path has grown, every gene is sent again before its acknowledgement arrives, and no round trip is measured.
+            var wait = (int)Math.Clamp(Mics.FastSystem - sentMics, 0, int.MaxValue);
+            if (wait > maxRtt)
+            {
+                maxRtt = wait;
             }
         }
     }
@@ -833,6 +931,17 @@ internal sealed partial class SendTransmission : IDisposable
         // Remove from sendTransmissions and dispose.
         this.Goshujin = null;
         this.DisposeInternal();
+    }
+
+    private void ReleaseGenes()
+    {// using (this.lockObject.EnterScope())
+        if (this.genes?.GeneSerialListChain is { } chain)
+        {
+            for (int i = chain.StartPosition, end = chain.EndPosition; i < end; i++)
+            {
+                chain.GetOrDefault(i)?.Dispose(false);
+            }
+        }
     }
 
     private void AcknowledgeBurstGene(ref SendGene? gene)
@@ -896,14 +1005,17 @@ internal sealed partial class SendTransmission : IDisposable
             return NetResult.Closed;
         }
 
-        // The answer to a knock is the only sign of life while the window is full, so knock at least twice within the transmission timeout.
-        var maxDelay = (int)Math.Clamp(this.Connection.Agreement.TransmissionTimeout.TotalMilliseconds / 2, 1, NetConstants.MaxSendStreamDelayMilliseconds);
-        var initialDelay = Math.Min(NetConstants.InitialSendStreamDelayMilliseconds, maxDelay);
+        // The answer to a knock is the only sign of life while the window is full, and a lost exchange is noticed only one interval later.
+        // So knock at least four times within the transmission timeout: after an exchange was lost at the longest interval, half of the timeout remains for the short intervals.
+        var maxDelay = (int)Math.Clamp(this.Connection.Agreement.TransmissionTimeout.TotalMilliseconds / 4, 1, NetConstants.MaxSendStreamDelayMilliseconds);
+        var initialDelay = Math.Min(NetConstants.InitialSendStreamDelayMilliseconds, Math.Max(1, maxDelay >> 1));
         var addSend = false;
         var sendKnock = true;
+        var unanswered = false; // The previous knock was not answered.
         var delay = initialDelay;
         while (true)
         {
+            var knocked = false;
             if (cancellationToken.IsCancellationRequested)
             {
                 return NetResult.Canceled;
@@ -930,7 +1042,9 @@ internal sealed partial class SendTransmission : IDisposable
             }
             else if (sendKnock && this.GeneSerialMax >= this.MaxReceivePosition)
             {
-                SendKnockFrame();
+                Volatile.Write(ref this.knockAnswered, false);
+                knocked = true;
+                this.Connection.SendKnockFrame(this.TransmissionId);
             }
 
             using (this.lockObject.EnterScope())
@@ -991,6 +1105,7 @@ internal sealed partial class SendTransmission : IDisposable
                     chain.Add(gene);
                     addSend = true;
                     delay = initialDelay;
+                    unanswered = false;
                     Debug.Assert(gene.GeneSerial == this.GeneSerialMax);
 
                     buffer = buffer.Slice(size);
@@ -1027,7 +1142,13 @@ internal sealed partial class SendTransmission : IDisposable
 
             if (sendKnock)
             {// No progress: the window update may have been lost, so ask for it again.
-                delay = Math.Min(delay << 1, maxDelay);
+                // An answer with an unchanged window shows a slow reader, and the interval grows. A knock without an answer shows nothing about the reader:
+                // the knock or its answer was lost. The first one starts again with the short interval, because the answer is the only sign of life while the window is full,
+                // and a few lost exchanges at the longest interval would close the connection.
+                // The first answer after that starts with the short interval as well: the interval that has grown while nothing was answered says nothing about the reader.
+                var answered = !knocked || Volatile.Read(ref this.knockAnswered);
+                delay = (answered == unanswered) ? initialDelay : Math.Min(delay << 1, maxDelay);
+                unanswered = !answered;
                 if (this.Connection.CloseIfTransmissionHasTimedOut())
                 {
                     return NetResult.Closed;
@@ -1035,24 +1156,9 @@ internal sealed partial class SendTransmission : IDisposable
             }
         }
 
-Exit:
-        if (addSend)
-        {
-            this.Connection.AddSend(this);
-        }
-
+Exit: // At least one gene has been added.
+        this.Connection.AddSend(this);
         return NetResult.Success;
-
-        void SendKnockFrame()
-        {// KnockFrameCode
-            Span<byte> frame = stackalloc byte[KnockFrame.Length];
-            var span = frame;
-            BitConverter.TryWriteBytes(span, (ushort)FrameType.Knock);
-            span = span.Slice(sizeof(ushort));
-            BitConverter.TryWriteBytes(span, this.TransmissionId);
-            span = span.Slice(sizeof(uint));
-            this.Connection.SendPriorityFrame(frame);
-        }
     }
 
     private void CreateFirstPacket_Block(int totalGene, uint dataKind, ulong dataId, ReadOnlySpan<byte> block, out BytePool.RentedMemory rentMemory)
@@ -1075,7 +1181,7 @@ Exit:
         BitConverter.TryWriteBytes(span, (ushort)DataControl.Valid); // DataControl
         span = span.Slice(sizeof(ushort));
 
-        BitConverter.TryWriteBytes(span, this.Connection.SmoothedRtt); // Rtt hint
+        BitConverter.TryWriteBytes(span, this.Connection.RttHint); // Rtt hint
         span = span.Slice(sizeof(int));
 
         BitConverter.TryWriteBytes(span, totalGene); // TotalGene
@@ -1111,7 +1217,7 @@ Exit:
         BitConverter.TryWriteBytes(span, (ushort)dataControl); // DataControl
         span = span.Slice(sizeof(ushort));
 
-        BitConverter.TryWriteBytes(span, this.Connection.SmoothedRtt); // Rtt hint
+        BitConverter.TryWriteBytes(span, this.Connection.RttHint); // Rtt hint
         span = span.Slice(sizeof(int));
 
         BitConverter.TryWriteBytes(span, maxStreamLength); // MaxStreamLength

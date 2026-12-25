@@ -13,10 +13,13 @@ internal class RelayKey
 {
     public RelayKey()
     {
+        this.salt = new();
     }
 
-    public RelayKey(RelayNode.GoshujinClass relayNodes)
+    public RelayKey(RelayNode.GoshujinClass relayNodes, RelaySalt? salt = null)
     {// using (relayNodes.LockObject.EnterScope())
+        // salt: the counter of the circuit. A relay that stays in the circuit keeps its keys in the next snapshot, so the snapshots of a circuit must not count separately.
+        this.salt = salt ?? new();
         this.NumberOfRelays = relayNodes.Count;
         var node = relayNodes.LinkedListChain.First;
         if (node is not null)
@@ -56,6 +59,7 @@ internal class RelayKey
     /// </summary>
     public long LastReceivedMics => Volatile.Read(ref this.lastReceivedMics);
 
+    private readonly RelaySalt salt; // Shared with the other snapshots of the circuit.
     private long lastReceivedMics; // The receiving threads write it, and RelayCircuit.Clean() reads it.
 
     /// <summary>
@@ -172,7 +176,7 @@ Exit:
         span = span.Slice(sizeof(RelayId));
 
         // RelayHeader
-        var relayHeader = new RelayHeader(RandomVault.Default.NextUInt32(), destination);
+        var relayHeader = new RelayHeader(this.salt.Next(), destination); // A counter: a random salt would repeat, and with it the nonces of both encryption layers (see RelaySalt).
         MemoryMarshal.Write(span, relayHeader);
         span = span.Slice(RelayHeader.Length);
 

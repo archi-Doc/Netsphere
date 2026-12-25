@@ -8,10 +8,6 @@ internal class NoCongestionControl : ICongestionControl
 {
     private const int MaxFreeNodes = 1_024;
 
-    public NoCongestionControl()
-    {
-    }
-
     #region FieldAndProperty
 
     public Lock SyncObject => this.lockObject;
@@ -61,9 +57,9 @@ internal class NoCongestionControl : ICongestionControl
     {
         using (this.lockObject.EnterScope())
         {
-            if (ack && sendGene.CurrentState == SendGene.State.Sent)
+            if (ack)
             {// Only an acknowledgement shows that the path works; disposing an unacknowledged gene must not reset the resend backoff.
-                sendGene.SendTransmission.Connection.ResetTaichi();
+                sendGene.SendTransmission.Connection.ProcessAcknowledged(sendGene.SendCount, sendGene.SentMics, true);
             }
 
             if (sendGene.Node is OrderedMultiMap<long, SendGene>.Node node)
@@ -73,8 +69,19 @@ internal class NoCongestionControl : ICongestionControl
         }
     }
 
+    void ICongestionControl.ReportDelivered(SendGene sendGene)
+    {// There is no window. The response has already ended the backoff (SendTransmission.ProcessReceive_Response).
+    }
+
     void ICongestionControl.LossDetected(Netsphere.Core.SendGene sendGene)
-    {
+    {// The gene is sent again by Process(), as soon as a round trip has passed since it was sent.
+        using (this.lockObject.EnterScope())
+        {
+            if (sendGene.Node is OrderedMultiMap<long, SendGene>.Node node)
+            {
+                this.genesInFlight.SetNodeKey(node, Mics.FastSystem);
+            }
+        }
     }
 
     bool ICongestionControl.Process(NetSender netSender, long elapsedMics, double elapsedMilliseconds)

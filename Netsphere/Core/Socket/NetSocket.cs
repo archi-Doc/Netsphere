@@ -65,7 +65,13 @@ public sealed class NetSocket
                     }
                     else
                     {
-                        core.socket.netTerminal.ProcessReceive(endpoint, rentArray, received);
+                        try
+                        {
+                            core.socket.netTerminal.ProcessReceive(endpoint, rentArray, received);
+                        }
+                        catch
+                        {// A handler failed, and the loop continues. Application code runs on this thread (the function for other packet types, the callback of a response channel), and its ObjectDisposedException must not be taken for the closed socket.
+                        }
                     }
                 }
                 catch (ObjectDisposedException)

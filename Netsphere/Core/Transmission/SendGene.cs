@@ -36,12 +36,16 @@ internal partial class SendGene
 
     public State CurrentState { get; private set; }
 
+    public int SendCount { get; private set; } // How many datagrams have been sent for this gene.
+
     public int GeneSerial
         => this.GeneSerialListLink.Position;
 
     internal object? Node; // using (this.CongestionControl.lockObject.EnterScope())
 
     internal int Taichi; // using (this.CongestionControl.lockObject.EnterScope()), NoCongestionControl: the multiplier of the retransmission timeout.
+
+    internal long LossMics; // using (this.CongestionControl.lockObject.EnterScope()), CubicCongestionControl: when the loss of the gene was detected (0: it was not sent again because of a detected loss).
 
     public bool CanSend
         => this.SendTransmission.Mode != NetTransmissionMode.Disposed &&
@@ -106,16 +110,22 @@ internal partial class SendGene
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int? Dispose(bool ack)
+    public int? Dispose(bool ack, bool delivered = false)
     {// using (SendTransmissions.lockObject.EnterScope())
+        // ack: an acknowledgement has arrived. delivered: it has not, but the response shows that the gene has arrived.
         int? rtt;
         using (this.CongestionControl.SyncObject.EnterScope())
         {
             // Retransmissions update both fields under the congestion lock. Capture the RTT and remove
             // the gene in the same critical section so a retransmission cannot make this sample ambiguous.
-            rtt = ack && this.CurrentState == State.Sent && this.Packet.IsRented
+            rtt = ack && this.SendCount == 1 && this.Packet.IsRented
                 ? (int)Math.Clamp(Mics.FastSystem - this.SentMics, 0, int.MaxValue)
                 : null;
+            if (delivered)
+            {
+                this.CongestionControl.ReportDelivered(this);
+            }
+
             this.CongestionControl.RemoveInFlight(this, ack);
             this.Packet = this.Packet.Return();
         }
@@ -125,10 +135,15 @@ internal partial class SendGene
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void DisposeMemory()
+    public void DisposeMemory(bool delivered = false)
     {// using (SendTransmissions.lockObject.EnterScope())
         using (this.CongestionControl.SyncObject.EnterScope())
         {
+            if (delivered)
+            {
+                this.CongestionControl.ReportDelivered(this);
+            }
+
             this.CongestionControl.RemoveInFlight(this, false);
             this.Packet = this.Packet.Return();
         }
@@ -170,6 +185,7 @@ internal partial class SendGene
         }
 
         this.SentMics = currentMics;
+        this.SendCount++;
         connection.MarkUnanswered(currentMics);
         if (this.CurrentState == State.Initial)
         {// First send

@@ -56,30 +56,15 @@ public static class NetHelper
     /// <typeparam name="T">The type of the object.</typeparam>
     /// <param name="seedKey">The secret key of the signer.</param>
     /// <param name="value">The object, which receives the public key, the time, the salt, and the signature.</param>
-    /// <param name="salt">The salt, usually <see cref="Connection.EmbryoSalt"/>. The receiver verifies it with <see cref="ValidateAndVerify{T}(T, ulong)"/>.</param>
+    /// <param name="salt">The salt. The receiver verifies it with <see cref="ValidateAndVerify{T}(T, ulong)"/>.<br/>
+    /// To bind the object to a connection, use <see cref="Sign{T}(SeedKey, T, Connection)"/> instead of passing <see cref="Connection.EmbryoSalt"/>, which is the same in both directions of a bidirectional connection.</param>
     /// <returns><see langword="true"/>.</returns>
     public static bool SignWithSalt<T>(this SeedKey seedKey, T value, ulong salt)
         where T : ITinyhandSerializable<T>, ISignAndVerify
     {
-        var writer = TinyhandWriter.CreateFromThreadStaticBuffer();
-        writer.Level = TinyhandWriter.DefaultSignatureLevel;
-        try
-        {
-            value.PublicKey = seedKey.GetSignaturePublicKey();
-            value.SignedMics = Mics.FastCorrected;
-            value.Salt = salt;
-            TinyhandSerializer.SerializeObject(ref writer, value, TinyhandSerializerOptions.Signature);
-            writer.FlushAndGetReadOnlySpan(out var span, out _);
-
-            var sign = new byte[CryptoSign.SignatureSize];
-            seedKey.Sign(span, sign);
-            value.Signature = sign;
-            return true;
-        }
-        finally
-        {
-            writer.Dispose();
-        }
+        value.Salt = salt;
+        seedKey.Sign(value);
+        return true;
     }
 
     /// <summary>
@@ -149,10 +134,7 @@ public static class NetHelper
                 foreach (var unicast in properties.UnicastAddresses)
                 {
                     var address = unicast.Address;
-                    if (unicast.SuffixOrigin != SuffixOrigin.Random &&
-                        address.AddressFamily == AddressFamily.InterNetworkV6 &&
-                        !address.IsIPv6LinkLocal &&
-                        !address.IsIPv6SiteLocal)
+                    if (IsStaticIpv6Address(address, unicast.SuffixOrigin))
                     {
                         ipv6 = address;
                         return true;
@@ -166,6 +148,21 @@ public static class NetHelper
 
         ipv6 = default;
         return false;
+    }
+
+    /// <summary>
+    /// Determines whether an address of a network interface is an IPv6 address that is neither temporary nor local.
+    /// </summary>
+    /// <param name="address">The address.</param>
+    /// <param name="suffixOrigin">How the interface obtained the suffix of the address. A random suffix marks a temporary address.</param>
+    /// <returns><see langword="true"/> if the IPv6 socket can be bound to the address.</returns>
+    internal static bool IsStaticIpv6Address(IPAddress address, SuffixOrigin suffixOrigin)
+    {// The loopback interface is up as well, and ::1 (a well-known suffix) is neither link-local nor site-local. A socket bound to it receives nothing from other hosts and cannot send to them.
+        return suffixOrigin != SuffixOrigin.Random &&
+            address.AddressFamily == AddressFamily.InterNetworkV6 &&
+            !address.IsIPv6LinkLocal &&
+            !address.IsIPv6SiteLocal &&
+            !IPAddress.IsLoopback(address);
     }
 
     /// <summary>
@@ -542,35 +539,18 @@ public static class NetHelper
     }
 
     /// <summary>
-    /// Signs an object with the current time and the salt of a connection.
+    /// Signs an object with the current time and the salt of a connection. The signature is valid only on that connection and in its direction.
     /// </summary>
     /// <typeparam name="T">The type of the object.</typeparam>
     /// <param name="seedKey">The secret key of the signer.</param>
     /// <param name="value">The object, which receives the public key, the time, the salt, and the signature.</param>
     /// <param name="connection">The connection through which the object is sent. The receiver verifies it with <see cref="ValidateAndVerify{T}(T, Connection)"/>.</param>
+    /// <remarks>The salt depends on the direction of a bidirectional connection (see <see cref="Connection.SignWithSalt{T}(T, SeedKey)"/>), so that the peer cannot present the object as its own.</remarks>
     public static void Sign<T>(this SeedKey seedKey, T value, Connection connection)
         where T : ITinyhandSerializable<T>, ISignAndVerify
     {
-        value.Salt = connection.EmbryoSalt;
-
-        var writer = TinyhandWriter.CreateFromThreadStaticBuffer();
-        writer.Level = TinyhandWriter.DefaultSignatureLevel;
-        try
-        {
-            value.PublicKey = seedKey.GetSignaturePublicKey();
-            value.SignedMics = Mics.FastCorrected;
-
-            TinyhandSerializer.SerializeObject(ref writer, value, TinyhandSerializerOptions.Signature);
-            writer.FlushAndGetReadOnlySpan(out var span, out _);
-
-            var sign = new byte[CryptoSign.SignatureSize];
-            seedKey.Sign(span, sign);
-            value.Signature = sign;
-        }
-        finally
-        {
-            writer.Dispose();
-        }
+        value.Salt = connection.TokenSalt;
+        seedKey.Sign(value);
     }
 
     /// <summary>
@@ -585,15 +565,15 @@ public static class NetHelper
         => value.Salt == salt && ValidateAndVerify(value);
 
     /// <summary>
-    /// Validates the object and verifies its signature against the connection salt.
+    /// Validates the object and verifies its signature against the connection salt, which <see cref="Sign{T}(SeedKey, T, Connection)"/> sets.
     /// </summary>
     /// <typeparam name="T">The type of the object.</typeparam>
     /// <param name="value">The object to be verified.</param>
-    /// <param name="connection">The connection to compare with the object's salt.</param>
+    /// <param name="connection">The connection through which the object was received. An object that was signed for the other direction of a bidirectional connection is not valid.</param>
     /// <returns>Whether validation, salt comparison, and signature verification succeeded.</returns>
     public static bool ValidateAndVerify<T>(this T value, Connection connection)
        where T : ITinyhandSerializable<T>, ISignAndVerify
-       => value.Salt == connection.EmbryoSalt && ValidateAndVerify(value);
+       => value.Salt == connection.TokenSalt && ValidateAndVerify(value);
 
     /// <summary>
     /// Validates the object and verifies its signature.

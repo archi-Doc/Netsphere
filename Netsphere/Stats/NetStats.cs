@@ -97,19 +97,19 @@ public sealed partial class NetStats
     /// Gets the IPv4 endpoints of this node reported by other nodes.
     /// </summary>
     [IgnoreMember]
-    public TrustSource<IPEndPoint?> Ipv4Endpoint { get; private set; } = new(EndpointTrustCapacity, EndpointTrustMinimum);
+    public TrustSource<IPEndPoint?> Ipv4Endpoint { get; } = new(EndpointTrustCapacity, EndpointTrustMinimum);
 
     /// <summary>
     /// Gets the IPv6 endpoints of this node reported by other nodes.
     /// </summary>
     [IgnoreMember]
-    public TrustSource<IPEndPoint?> Ipv6Endpoint { get; private set; } = new(EndpointTrustCapacity, EndpointTrustMinimum);
+    public TrustSource<IPEndPoint?> Ipv6Endpoint { get; } = new(EndpointTrustCapacity, EndpointTrustMinimum);
 
     /// <summary>
     /// Gets the UDP ports of this node seen by other nodes, which can differ from <see cref="NetOptions.Port"/> behind a NAT. The application adds them, for example from the port of <see cref="Netsphere.Packet.PingPacketResponse.SourceEndpoint"/>.
     /// </summary>
     [IgnoreMember]
-    public TrustSource<int> OutboundPort { get; private set; } = new(EndpointTrustCapacity, EndpointTrustMinimum);
+    public TrustSource<int> OutboundPort { get; } = new(EndpointTrustCapacity, EndpointTrustMinimum);
 
     /// <summary>
     /// Gets the loopback endpoint of this node.
@@ -131,7 +131,7 @@ public sealed partial class NetStats
     /// </summary>
     /// <param name="address">The address.</param>
     /// <param name="endpointResolution">How to select between IPv4 and IPv6. IPv6 is preferred only while <see cref="IsIpv6Supported"/> is <see langword="true"/>.</param>
-    /// <param name="endPoint">The endpoint.</param>
+    /// <param name="endPoint">The endpoint. Its <see cref="IPEndPoint"/> can be shared with other callers and with the connections of the library, and must not be modified.</param>
     /// <returns><see langword="true"/> if the address has a suitable endpoint.</returns>
     public bool TryCreateEndpoint(ref NetAddress address, EndpointResolution endpointResolution, out NetEndpoint endPoint)
     {

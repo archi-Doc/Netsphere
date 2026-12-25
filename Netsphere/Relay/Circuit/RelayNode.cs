@@ -61,7 +61,7 @@ public sealed partial class RelayNode
     /// </summary>
     public ClientConnection ClientConnection { get; }
 
-    internal byte[] InnerKeyAndNonce { get; private set; } = [];
+    internal byte[] InnerKeyAndNonce { get; private set; }
 
     #endregion
 
