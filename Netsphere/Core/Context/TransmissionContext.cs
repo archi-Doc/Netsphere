@@ -217,7 +217,8 @@ public sealed class TransmissionContext : ITransmissionContextInternal
         }
 
         if (!NetHelper.TrySerialize(data, out var rentMemory))
-        {
+        {// Record the failure so that a fallback reply (for example, from InvokeRPC or InvokeStream) does not report success.
+            this.Result = NetResult.SerializationFailed;
             return NetResult.SerializationFailed;
         }
 

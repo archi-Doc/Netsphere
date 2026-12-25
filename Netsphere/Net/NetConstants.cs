@@ -59,7 +59,8 @@ public static class NetConstants
     internal const bool LogLowLevelNet = false;
     internal const int AckDelayMics = 10_000; // 10ms
     internal const long ConnectionClosedToDisposalMics = 10_000_000; // 10s
-    internal const long ConnectionReleaseMarginMics = ConnectionClosedToDisposalMics + 3_000_000; // 13s: from the closure of an idle server connection to its release (see ConnectionTerminal.Clean, which runs every second).
+    internal const long AcceptedConnectionMarginMics = 2_000_000; // 2s: how much longer than its peer the node that has accepted a connection keeps it while it is idle (the interval of ConnectionTerminal.Clean, and the way of a request or a close frame).
+    internal const long ConnectionReleaseMarginMics = ConnectionClosedToDisposalMics + AcceptedConnectionMarginMics + 3_000_000; // 15s: from the end of the retention of an idle server connection to its release (see ConnectionTerminal.Clean, which runs every second).
     internal const int TransmissionTimeoutMics = 5_000_000; // 5s: the minimum time to keep a transmission that makes no progress.
     internal const int TransmissionTimeoutMarginMics = 1_000_000; // 1s: added to ConnectionAgreement.TransmissionTimeout, so that the request itself times out first.
     internal const int TransmissionDisposalMics = 5_000_000; // 5s

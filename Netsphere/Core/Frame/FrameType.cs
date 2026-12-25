@@ -8,7 +8,7 @@ namespace Netsphere.Packet;
 public enum FrameType : ushort
 {
     /// <summary>
-    /// Closes the connection.
+    /// Closes the connection. The frame names the requests that end with it, so that a later request is not affected if the network has delivered it first.
     /// </summary>
     Close,
 

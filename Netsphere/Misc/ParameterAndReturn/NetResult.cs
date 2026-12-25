@@ -33,7 +33,7 @@ public enum NetResult : byte
     Canceled,
 
     /// <summary>
-    /// The connection or the terminal is closed. Connect again.
+    /// The connection or the terminal is closed. Connect again. If it was closed while the request was in progress, the server may have executed the request.
     /// </summary>
     Closed,
 

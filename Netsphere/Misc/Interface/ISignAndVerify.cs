@@ -25,7 +25,7 @@ public interface ISignAndVerify : IValidatable
     long SignedMics { get; set; }
 
     /// <summary>
-    /// Gets or sets a value that binds the signature to a connection (<see cref="Connection.EmbryoSalt"/>), which prevents the reuse of the object on another connection.
+    /// Gets or sets a value that binds the signature to one direction of a connection (<see cref="Connection.SignWithSalt{T}(T, SeedKey)"/>), which prevents the reuse of the object on another connection, and by the peer on the same connection.
     /// </summary>
     ulong Salt { get; set; }
 }

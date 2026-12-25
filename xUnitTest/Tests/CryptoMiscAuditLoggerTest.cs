@@ -299,5 +299,5 @@ public class CryptoMiscAuditLoggerTest
         => new(this.logUnit.RootLogService, typeof(CryptoMiscAuditLoggerTest), LogLevel.Information, id, message);
 
     private void Add(IdFileLoggerWorker worker, long id, string message)
-        => worker.Add(new(this.NewEvent(id, message)));
+        => worker.Add(this.NewEvent(id, message));
 }

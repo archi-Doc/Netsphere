@@ -307,6 +307,10 @@ public class LifecycleReviewTest
         {
         }
 
+        public void ReportDelivered(SendGene sendGene)
+        {
+        }
+
         public void LossDetected(SendGene sendGene)
         {
         }

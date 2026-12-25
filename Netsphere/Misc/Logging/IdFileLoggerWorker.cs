@@ -1,6 +1,7 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text;
 
 namespace Netsphere.Logging;
@@ -22,31 +23,29 @@ internal partial class IdFileLoggerWorker : TaskCore
             this.FilePath = this.worker.basePath + this.Id.ToString("X4") + this.worker.baseExtension;
         }
 
-        public void Enqueue(IdFileLoggerWork work)
-            => this.queue.Enqueue(work);
+        public void Append(in LogEvent logEvent)
+        {// The event is formatted when it is dispatched, so that neither a wrapper object nor a second queue is needed for it.
+            var sb = this.pending; // It still holds the text of a failed write.
+            try
+            {
+                this.worker.formatter.Format(sb, logEvent);
+            }
+            catch
+            {// An invalid format string. Complete the line with the message, so that neither this event nor the following ones are lost.
+                sb.Append(logEvent.Message);
+            }
+
+            sb.Append(Environment.NewLine);
+        }
 
         public async Task Flush(bool terminate)
         {
-            if (this.queue.Count == 0 && this.pending.Length == 0)
+            if (this.pending.Length == 0)
             {
                 return;
             }
 
-            var sb = this.pending; // It still holds the text of a failed write.
-            while (this.queue.TryDequeue(out var work))
-            {
-                try
-                {
-                    this.worker.formatter.Format(sb, work.LogEvent);
-                }
-                catch
-                {// An invalid format string. Complete the line with the message, so that neither this event nor the following ones are lost.
-                    sb.Append(work.LogEvent.Message);
-                }
-
-                sb.Append(Environment.NewLine);
-            }
-
+            var sb = this.pending;
             var written = false;
             try
             {
@@ -93,8 +92,7 @@ internal partial class IdFileLoggerWorker : TaskCore
         public string FilePath { get; private set; }
 
         private IdFileLoggerWorker worker;
-        private Queue<IdFileLoggerWork> queue = new();
-        private StringBuilder pending = new();
+        private StringBuilder pending = new(); // The formatted events that are not written yet.
     }
 
     public IdFileLoggerWorker(ExecutionGroup parent, ILogService logService, IdFileLoggerOptions options)
@@ -135,48 +133,17 @@ internal partial class IdFileLoggerWorker : TaskCore
         await worker.TryFlush().ConfigureAwait(false);
     }
 
-    public void Add(IdFileLoggerWork work)
-    {
-        this.queue.Enqueue(work);
+    public void Add(LogEvent logEvent)
+    {// The event is a struct: it is copied into the queue, and nothing is allocated for it.
+        this.queue.Enqueue(logEvent);
     }
 
     public async Task Sync()
     {
-        var directory = Path.GetDirectoryName(this.basePath);
-        if (directory == null)
-        {
-            return;
-        }
-
         await this.semaphore.WaitAsync().ConfigureAwait(false);
         try
         {
-            foreach (var x in Directory.EnumerateFiles(directory, this.baseFile + "*" + this.baseExtension, SearchOption.TopDirectoryOnly))
-            {
-                var fileName = Path.GetFileName(x);
-                var idLength = fileName.Length - this.baseFile.Length - this.baseExtension.Length;
-                if (idLength < 0)
-                {
-                    continue;
-                }
-
-                var idString = fileName.Substring(this.baseFile.Length, idLength);
-                if (long.TryParse(idString, System.Globalization.NumberStyles.HexNumber, null, out var id))
-                {
-                    var stream = this.goshujin.IdChain.FindFirst(id);
-                    if (stream == null)
-                    {// New
-                        stream = new Stream(this, id);
-                        this.goshujin.Add(stream);
-                    }
-                }
-            }
-
-            var capacity = this.options.ClearLogsAtStartup ? 0 : this.options.MaxStreamCapacity;
-            this.LimitStream(capacity);
-        }
-        catch
-        {
+            this.SyncCore();
         }
         finally
         {
@@ -189,15 +156,17 @@ internal partial class IdFileLoggerWorker : TaskCore
         await this.semaphore.WaitAsync().ConfigureAwait(false);
         try
         {
+            this.SyncCore(); // A flush can come before the worker has started. The scan must come before the first write, because it would clear the files of this session.
+
             var count = 0;
 
             // On termination, write all events that are queued now, not only one batch. The number is fixed here, so that threads which keep logging cannot keep the flush alive.
             var max = terminate ? Math.Max(this.queue.Count, MaxFlush) : MaxFlush;
-            while (count < max && this.queue.TryDequeue(out var work))
+            while (count < max && this.queue.TryDequeue(out var logEvent))
             {
                 count++;
 
-                var id = work.LogEvent.EventId;
+                var id = logEvent.EventId;
                 var stream = this.goshujin.IdChain.FindFirst(id);
                 if (stream == null)
                 {// New
@@ -210,7 +179,7 @@ internal partial class IdFileLoggerWorker : TaskCore
                     stream.Goshujin = this.goshujin;
                 }
 
-                stream.Enqueue(work);
+                stream.Append(logEvent);
 
                 if (count % MaxFlush == 0 && count < max)
                 {// Write each full batch before the next one is taken, to limit the memory in use.
@@ -243,6 +212,55 @@ internal partial class IdFileLoggerWorker : TaskCore
             {// The worker must terminate even if the flush fails.
                 this.RequestTermination();
             }
+        }
+    }
+
+    private void SyncCore()
+    {// The semaphore is held. The files of earlier sessions are adopted once, before the first write of this session.
+        if (this.synced)
+        {
+            return;
+        }
+
+        this.synced = true; // Also when the scan fails: a later scan would find the files of this session, and clear them with ClearLogsAtStartup.
+        var directory = Path.GetDirectoryName(this.basePath);
+        if (directory == null)
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (var x in Directory.EnumerateFiles(directory, this.baseFile + "*" + this.baseExtension, SearchOption.TopDirectoryOnly))
+            {
+                var fileName = Path.GetFileName(x);
+                var idLength = fileName.Length - this.baseFile.Length - this.baseExtension.Length;
+                if (idLength < 0)
+                {
+                    continue;
+                }
+
+                // Only a name that this logger writes is adopted: the file of a stream is deleted through the name that is built from the id.
+                // Other names that are hexadecimal (lower case, less than four digits) belong to somebody else, and so does a date of eight digits: it is the daily file of FileLogOutput, which has the same default path.
+                var idString = fileName.Substring(this.baseFile.Length, idLength);
+                if (long.TryParse(idString, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var id) &&
+                    string.Equals(id.ToString("X4"), idString, StringComparison.Ordinal) &&
+                    !(idString.Length == 8 && DateOnly.TryParseExact(idString, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)))
+                {
+                    var stream = this.goshujin.IdChain.FindFirst(id);
+                    if (stream == null)
+                    {// New
+                        stream = new Stream(this, id);
+                        this.goshujin.Add(stream);
+                    }
+                }
+            }
+
+            var capacity = this.options.ClearLogsAtStartup ? 0 : this.options.MaxStreamCapacity;
+            this.LimitStream(capacity);
+        }
+        catch
+        {
         }
     }
 
@@ -348,18 +366,9 @@ internal partial class IdFileLoggerWorker : TaskCore
     private SimpleLogFormatter formatter;
 
     private SemaphoreSlim semaphore = new(1, 1);
-    private ConcurrentQueue<IdFileLoggerWork> queue = new();
+    private bool synced; // The files of earlier sessions were scanned. Guarded by the semaphore.
+    private ConcurrentQueue<LogEvent> queue = new();
     private Stream.GoshujinClass goshujin = new();
     // private DateTime limitLogTime;
     // private int limitLogCount = 0;
-}
-
-internal class IdFileLoggerWork
-{
-    public IdFileLoggerWork(LogEvent logEvent)
-    {
-        this.LogEvent = logEvent;
-    }
-
-    public LogEvent LogEvent { get; }
 }

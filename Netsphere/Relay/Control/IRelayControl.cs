@@ -10,7 +10,7 @@ namespace Netsphere.Relay;
 public interface IRelayControl
 {
     /// <summary>
-    /// Gets the maximum number of relays that this node provides.
+    /// Gets the maximum number of relays that this node provides. A node provides at most 16,384 relays, also when the value is larger, because each relay uses two of the 65,535 relay ids.
     /// </summary>
     int MaxRelayExchanges { get; }
 

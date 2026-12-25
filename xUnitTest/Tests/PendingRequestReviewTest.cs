@@ -122,7 +122,7 @@ public class PendingRequestReviewTest
     {
         var terminal = new ConnectionTerminal(this.fixture.NetUnit.ServiceProvider, this.fixture.NetUnit.NetTerminal);
         using var client = this.CreateConnection(new() { MinimumConnectionRetentionMics = Mics.FromSeconds(1), TransmissionTimeout = TimeSpan.FromSeconds(20) }, terminal);
-        using var server = new ServerConnection(client);
+        using var server = new ServerConnection(client) { BidirectionalConnection = default, }; // The side of the client is on another node.
         GetField<ServerConnection.GoshujinClass>(terminal, "serverConnections").Add(server);
 
         server.LastEventMics = Mics.GetSystem() - Mics.FromSeconds(5);
@@ -162,14 +162,22 @@ public class PendingRequestReviewTest
         ReceiveFirstGene(server, 1);
         ReceiveFirstGene(server, 2);
         ReceiveFirstGene(server, 3);
-        ReceiveFirstGene(server, 4);
-        Assert.Equal([1u, 2u, 3u], GetReceivers(server).Select(x => x.TransmissionId));
 
-        // The client has abandoned one of them if it starts another request. Only the one idle for the longest time makes room.
+        // The client keeps its limit, so it has abandoned one of them if it starts another request. It does not tell the server which one, for example after a cancellation.
+        ReceiveFirstGene(server, 4);
+        ReceiveFirstGene(server, 5);
+        ReceiveFirstGene(server, 6);
+        Assert.Equal([1u, 2u, 3u, 4u, 5u, 6u], GetReceivers(server).Select(x => x.TransmissionId));
+
+        // The abandoned requests are limited, too.
+        ReceiveFirstGene(server, 7);
+        Assert.Equal([1u, 2u, 3u, 4u, 5u, 6u], GetReceivers(server).Select(x => x.TransmissionId));
+
+        // Only the one idle for the longest time makes room.
         GetReceivers(server)[0].ReceivedOrDisposedMics = Mics.FastSystem - Mics.FromSeconds(8);
         GetReceivers(server)[1].ReceivedOrDisposedMics = Mics.FastSystem - Mics.FromSeconds(7);
-        ReceiveFirstGene(server, 4);
-        Assert.Equal([2u, 3u, 4u], GetReceivers(server).Select(x => x.TransmissionId));
+        ReceiveFirstGene(server, 7);
+        Assert.Equal([2u, 3u, 4u, 5u, 6u, 7u], GetReceivers(server).Select(x => x.TransmissionId));
         server.CloseAllTransmission();
     }
 

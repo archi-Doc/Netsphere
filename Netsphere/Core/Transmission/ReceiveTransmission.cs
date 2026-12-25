@@ -70,6 +70,28 @@ internal sealed partial class ReceiveTransmission : IDisposable
         }
     }
 
+    /// <summary>
+    /// Gets a value indicating whether this is a stream whose reader has not consumed the received data yet, and is not waiting for the peer.<br/>
+    /// The peer may have sent everything and released its side, so it does not count such a stream as one of its transmissions anymore.
+    /// </summary>
+    internal bool IsHeldByReader
+    {
+        get
+        {
+            using (this.lockObject.EnterScope())
+            {
+                return this.HasUnreadData && this.readerPosition == int.MaxValue;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets a value indicating whether this is a stream with data that arrived in order and that the reader has not consumed yet.
+    /// </summary>
+    private bool HasUnreadData // using (this.lockObject.EnterScope())
+        => this.Mode == NetTransmissionMode.Stream && this.genes is not null &&
+        this.genes.DataPositionListChain.StartPosition < this.successiveReceivedPosition; // The window starts at the gene that the reader consumes next.
+
 #pragma warning disable SA1401 // Fields should be private
     // Received/Disposed list, lock (Connection.receiveTransmissions.SyncObject)
     internal UnorderedLinkedList<ReceiveTransmission>.Node? ReceivedOrDisposedNode;
@@ -90,6 +112,7 @@ internal sealed partial class ReceiveTransmission : IDisposable
     private int discardNotices; // How often the sender has been told that this transmission was discarded.
     private int advertisedReceivePosition; // The last MaxReceivePosition reported to the sender of the stream.
     private int readerPosition = int.MaxValue; // SuccessiveReceivedPosition that the waiting stream reader needs in order to continue.
+    private bool endsAfterReceivedData; // The connection was closed while the stream held unread data. The reader gets that data, and then the stream ends, also when the connection has been opened again.
     private StreamSignal? readerSignal;
     private NetResult streamResult = NetResult.Closed; // Successful block receipt or the stream reader's result; other disposal is reported as Closed.
     private ReceiveGene? gene0; // Gene 0
@@ -139,7 +162,7 @@ internal sealed partial class ReceiveTransmission : IDisposable
 
         using (this.lockObject.EnterScope())
         {
-            this.DisposeInternal(result);
+            this.DisposeInternal(this.endsAfterReceivedData ? NetResult.Closed : result); // The stream ended when its connection was closed, whatever releases it afterwards.
         }
     }
 
@@ -200,15 +223,39 @@ internal sealed partial class ReceiveTransmission : IDisposable
 
         using (this.lockObject.EnterScope())
         {
-            if (this.Mode == NetTransmissionMode.Stream && this.genes is not null &&
-                this.readerPosition == int.MaxValue &&
-                this.genes.DataPositionListChain.StartPosition < this.successiveReceivedPosition)
+            if (this.HasUnreadData && this.readerPosition == int.MaxValue)
             {// The peer may have sent everything, and the local reader is still consuming the received data (it is not waiting for the peer).
                 return currentMics >= this.LastReadMics + NetConstants.MaxStreamReadStallMics;
             }
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Determines whether the reader of a stream can still consume received data after the connection has been closed.
+    /// </summary>
+    /// <param name="currentMics">The current time.</param>
+    /// <param name="closing"><see langword="true"/> when the connection is being closed and keeps the stream: the stream then ends after the received data, and a waiting reader is resumed to read it.</param>
+    /// <returns><see langword="true"/> if received data is unread, and the reader has not stopped for <see cref="NetConstants.MaxStreamReadStallMics"/>.</returns>
+    internal bool IsReadableAfterClose(long currentMics, bool closing)
+    {// using (Connection.receiveTransmissions.LockObject.EnterScope())
+        using (this.lockObject.EnterScope())
+        {
+            // A reader that waits for more genes than have arrived is included: it may just have been signaled, for example for the end of the stream.
+            if (!this.HasUnreadData || currentMics >= this.LastReadMics + NetConstants.MaxStreamReadStallMics)
+            {
+                return false;
+            }
+
+            if (closing)
+            {// The peer has released the stream, or releases it when it learns of the close. Opening the connection again does not bring the stream back.
+                this.endsAfterReceivedData = true;
+                this.readerSignal?.Set();
+            }
+
+            return true;
+        }
     }
 
     internal int AdvertiseReceivePosition()
@@ -796,11 +843,8 @@ Abort:
                     goto Cancel;
                 }
 
-                if (!this.Connection.IsActive)
-                {
-                    return (NetResult.Closed, written);
-                }
-                else if (this.Mode != NetTransmissionMode.Stream)
+                var active = !this.endsAfterReceivedData && this.Connection.IsActive; // A closed connection keeps a stream until the data that it has received is read (IsReadableAfterClose), so read it first.
+                if (this.Mode != NetTransmissionMode.Stream)
                 {
                     return (this.streamResult, written);
                 }
@@ -879,9 +923,15 @@ Abort:
                     goto Complete;
                 }
 
+                if (!active && remaining > 0)
+                {// The peer stops sending to a closed connection, so the reader does not wait. The data that had arrived has been read.
+                    return (NetResult.Closed, written);
+                }
+
                 // Work in quarters of the window: the sender does not have to wait for the space, and the reader is not resumed for every gene.
+                // A closed connection reports nothing: the report would open the closed connection of the peer again.
                 var quarter = Math.Max(1, chain.Capacity >> 2);
-                receivePosition = chain.EndPosition - this.advertisedReceivePosition >= quarter ? this.AdvertiseReceivePositionInternal() : 0;
+                receivePosition = active && chain.EndPosition - this.advertisedReceivePosition >= quarter ? this.AdvertiseReceivePositionInternal() : 0;
                 if (remaining > 0)
                 {
                     var requiredGenes = Math.Min(remaining, stream.MaxStreamLength - stream.ReceivedLength) / FollowingGeneFrame.MaxGeneLength;

@@ -76,7 +76,7 @@ public class VisceralAttribute : IComparable<VisceralAttribute>
             if (x.Kind == TypedConstantKind.Array)
             {
                 // this.ConstructorArguments[n++] = ValueToString(x);
-                if (x.Values.Length > 0)
+                if (!x.IsNull && x.Values.Length > 0)
                 {
                     this.ConstructorArguments[n++] = x.Values[0];
                 }
@@ -91,7 +91,11 @@ public class VisceralAttribute : IComparable<VisceralAttribute>
         this.NamedArguments = new KeyValuePair<string, object?>[attributeData.NamedArguments.Length];
         foreach (var x in attributeData.NamedArguments)
         {
-            if (x.Value.Kind != TypedConstantKind.Array)
+            if (x.Value.IsNull)
+            {// Also for an array, which has no values then.
+                this.NamedArguments[n++] = new KeyValuePair<string, object?>(x.Key, null);
+            }
+            else if (x.Value.Kind != TypedConstantKind.Array)
             {
                 this.NamedArguments[n++] = new KeyValuePair<string, object?>(x.Key, x.Value.Value);
             }
@@ -106,9 +110,9 @@ public class VisceralAttribute : IComparable<VisceralAttribute>
 
         string ValueToString(TypedConstant value)
         {
-            if (value.Kind != TypedConstantKind.Array)
+            if (value.Kind != TypedConstantKind.Array || value.IsNull)
             {
-                return value.ToCSharpString();
+                return ConstantToString(value);
             }
 
             var sb = new StringBuilder("new ");
@@ -127,7 +131,7 @@ public class VisceralAttribute : IComparable<VisceralAttribute>
             {
                 if (y.Kind != TypedConstantKind.Array)
                 {
-                    sb.Append(y.ToCSharpString());
+                    sb.Append(ConstantToString(y));
                 }
                 else
                 {
@@ -139,6 +143,18 @@ public class VisceralAttribute : IComparable<VisceralAttribute>
 
             sb.Append("}");
             return sb.ToString();
+        }
+
+        static string ConstantToString(TypedConstant value)
+        {// A literal alone is an int or a double, and a whole double is written like an int (9.0 becomes 9). The type must be kept, because the elements of object[] are boxed.
+            var text = value.ToCSharpString();
+            if (value is { IsNull: false, Kind: TypedConstantKind.Primitive or TypedConstantKind.Enum } &&
+                value.Type is { SpecialType: not (SpecialType.System_Boolean or SpecialType.System_Char or SpecialType.System_String or SpecialType.System_Int32) } type)
+            {
+                text = $"({type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)})({text})";
+            }
+
+            return text;
         }
     }
 
@@ -1464,12 +1480,18 @@ public abstract class VisceralObjectBase<T> : IComparable<T>
                 {// Symbol
                     if (this.symbol is ITypeSymbol typeSymbol && typeSymbol.BaseType is { } baseType)
                     {// Type
-                        if (baseType.SpecialType == SpecialType.System_Object)
-                        {
+                        if (baseType.SpecialType == SpecialType.System_Object ||
+                            baseType.TypeKind == TypeKind.Error)
+                        {// No base type, or one that does not exist or is circular, for example while its name is being typed (class UserService : UserService).
+                            // Body.Add() finds the latter by its full name and returns this object, and a loop over the base types would not end.
                             return null;
                         }
 
                         this.baseObject = this.Body.Add(baseType);
+                        if (!SymbolEqualityComparer.Default.Equals(this.baseObject?.symbol?.ContainingAssembly, baseType.ContainingAssembly))
+                        {// Another class with the same full name: this one, or one that is derived from the base type. It would not end for the same reason.
+                            this.baseObject = default;
+                        }
                     }
                 }
                 else if (this.type != null)

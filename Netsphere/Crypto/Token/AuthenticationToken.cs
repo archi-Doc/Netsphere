@@ -43,7 +43,7 @@ public sealed partial class AuthenticationToken : ISignAndVerify, IEquatable<Aut
     /// Creates a token for <see cref="ClientConnection.SetAuthenticationToken(AuthenticationToken)"/>.
     /// </summary>
     /// <param name="seedKey">The secret key of the user.</param>
-    /// <param name="connection">The connection. The token is not valid on other connections.</param>
+    /// <param name="connection">The connection that sends the token. The token is not valid on other connections, and not in the other direction of a bidirectional connection.</param>
     /// <returns>The signed token.</returns>
     public static AuthenticationToken CreateAndSign(SeedKey seedKey, Connection connection)
     {

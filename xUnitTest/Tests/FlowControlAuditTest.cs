@@ -59,12 +59,17 @@ public class FlowControlAuditTest : IDisposable
         Assert.Equal(66_666, GetField<long>(control, "boostMics"));
         Assert.False(GetField<bool>(control, "capacityLimited"));
 
-        // The genes after the first one are still paced: 1 / 0.15 = 7 rounds for the next one.
-        var genes = this.SendGenes(control, 1);
-        Assert.True(control.IsCongested);
+        // Nothing is in flight, so the first gene is not paced, and the rest of the initial window could follow it in the same round.
+        var genes = this.SendGenes(control, 1).ToList();
+        Assert.False(control.IsCongested);
+
+        // With a gene in flight the capacity follows the genes in flight: the next round leaves room for one more gene,
+        // and the following ones are paced: 1 / 0.15 = 7 rounds for the next one.
         control.Process(this.idleSender, 1_000, 1d);
+        Assert.Equal(2, GetField<int>(control, "capacityInt"));
+        genes.AddRange(this.SendGenes(control, 1));
         Assert.True(control.IsCongested);
-        var rounds = 1;
+        var rounds = 0;
         while (control.IsCongested && rounds < 100)
         {
             control.Process(this.idleSender, 1_000, 1d);
@@ -76,25 +81,30 @@ public class FlowControlAuditTest : IDisposable
     }
 
     [Fact]
-    public void ANewControllerSendsTheFirstGeneAtOnce()
+    public void ANewControllerSendsTheInitialWindowAtOnce()
     {
         this.connection.AddRtt(300_000);
         ICongestionControl control = new CubicCongestionControl(this.connection);
         Assert.False(control.IsCongested);
+        Assert.Equal(10, GetField<int>(control, "capacityInt")); // From the start: the first genes may leave before the first round of the controller.
         for (var i = 0; i < 200; i++)
         {
             control.Process(this.idleSender, 1_000, 1d);
             Assert.False(control.IsCongested);
         }
 
-        // A single gene, not a burst.
-        var genes = this.SendGenes(control, 1).ToList();
-        Assert.True(control.IsCongested);
-        control.Process(this.idleSender, 1_000, 1d);
+        // Nothing has been sent, so nothing is paced: ten genes leave at once, like the initial window, and not one more.
+        Assert.Equal(10, GetField<int>(control, "capacityInt"));
+        var genes = new List<SendGene>();
+        for (var i = 0; i < 10; i++)
+        {
+            Assert.False(control.IsCongested);
+            genes.AddRange(this.SendGenes(control, 1));
+        }
+
         Assert.True(control.IsCongested);
 
         // The window still limits the genes in flight, however long the sender waits.
-        genes.AddRange(this.SendGenes(control, 9));
         Assert.Equal(10, control.NumberInFlight);
         for (var i = 0; i < 1_000; i++)
         {
@@ -104,6 +114,40 @@ public class FlowControlAuditTest : IDisposable
 
         Assert.Equal(10, GetField<int>(control, "capacityInt"));
         DisposeGenes(genes);
+    }
+
+    [Fact]
+    public void AnEmptyWindowGetsTheUnusedBudgetOfThePacingAtOnce()
+    {// 0.01 genes per millisecond: the time that this test takes does not add a gene.
+        this.connection.AddRtt(1_000_000);
+        ICongestionControl control = new CubicCongestionControl(this.connection);
+        var genes = this.SendGenes(control, 4);
+        control.Process(this.idleSender, 1_000, 1d);
+        Assert.Equal(5, GetField<int>(control, "capacityInt")); // The genes in flight and one more.
+
+        // The genes are acknowledged right after they were sent. The window is empty, but the pacing has no unused budget:
+        // a single gene, and not the initial window again. A transfer whose window happens to be empty is still paced.
+        Assert.All(genes, x => Assert.NotNull(x.Dispose(true)));
+        control.Process(this.idleSender, 1_000, 1d);
+        Assert.Equal(0, control.NumberInFlight);
+        Assert.Equal(1, GetField<int>(control, "capacityInt"));
+        Assert.False(control.IsCongested);
+
+        // A little more than half a round trip after the last gene, the pacing would have sent five genes. They are available at once.
+        SetField(control, "sentMics", Mics.FastSystem - 520_000);
+        control.Process(this.idleSender, 1_000, 1d);
+        Assert.Equal(5, GetField<int>(control, "capacityInt"));
+
+        // At most the initial window, however long the pause and however large the window.
+        SetField(control, "cwnd", 30d);
+        SetField(control, "sentMics", Mics.FastSystem - 60_000_000);
+        control.Process(this.idleSender, 1_000, 1d);
+        Assert.Equal(10, GetField<int>(control, "capacityInt"));
+
+        // And never more than the window.
+        SetField(control, "cwnd", 4d);
+        control.Process(this.idleSender, 1_000, 1d);
+        Assert.Equal(4, GetField<int>(control, "capacityInt"));
     }
 
     [Fact]
@@ -251,13 +295,22 @@ public class FlowControlAuditTest : IDisposable
         Assert.Equal(20d, GetField<double>(control, "cwnd"));
         Assert.Equal(0, GetField<int>(control, "ackCount"));
 
-        // Six genes fill the capacity.
-        Assert.Equal(6, GetField<int>(control, "capacityInt"));
-        genes = this.SendGenes(control, 6);
+        // Nor do nine genes. The use is measured by the window and not by the capacity, which follows the genes in flight:
+        // slow start doubles the window per round trip, so it is in use when half of it is in flight.
+        genes = this.SendGenes(control, 9);
         Process(1);
         Assert.All(genes, x => Assert.NotNull(x.Dispose(true)));
         Process(10);
-        Assert.Equal(26d, GetField<double>(control, "cwnd"));
+        Assert.Equal(20d, GetField<double>(control, "cwnd"));
+        Assert.Equal(0, GetField<int>(control, "ackCount"));
+
+        // Ten genes are half of the window of 20, and each acknowledgement adds a gene.
+        genes = this.SendGenes(control, 10);
+        Process(1);
+        Assert.All(genes, x => Assert.NotNull(x.Dispose(true)));
+        Process(10);
+        Assert.Equal(30d, GetField<double>(control, "cwnd"));
+        Assert.True(GetField<bool>(control, "slowstart"));
 
         void Process(int count)
         {
@@ -268,25 +321,30 @@ public class FlowControlAuditTest : IDisposable
         }
     }
 
-    [Fact]
-    public void EveryLossEventReducesTheWindowOnceDownToTheMinimum()
+    [Theory]
+    [InlineData(true)] // Slow start with the initial window: a reduction does not end it, and its threshold stays at the maximum.
+    [InlineData(false)] // After slow start the threshold follows the window.
+    public void EveryLossEventReducesTheWindowOnceDownToTheMinimum(bool slowStart)
     {
         this.connection.AddRtt(5_000);
         ICongestionControl control = new CubicCongestionControl(this.connection);
+        SetField(control, "slowstart", slowStart);
         var genes = this.SendGenes(control, 4).ToList();
 
         Assert.Equal(1, LoseEverything());
         Assert.Equal(8d, GetField<double>(control, "cwnd"));
-        Assert.Equal(8d, GetField<double>(control, "ssthresh"));
+        Assert.Equal(slowStart ? 10_000d : 8d, GetField<double>(control, "ssthresh"));
         Assert.Equal(10d, GetField<double>(control, "lastMaxCwnd"));
 
         // The window had not regained the last maximum: the next one is set below the window (fast convergence).
-        // The window itself has already grown a little by the acknowledgement, so the reduced value is read from the threshold.
         Acknowledge();
         Assert.Equal(1, LoseEverything());
-        Assert.Equal(6.4d, GetField<double>(control, "ssthresh"), 9);
+        Assert.Equal(slowStart ? 10_000d : 6.4d, GetField<double>(control, "ssthresh"), 9);
         Assert.Equal(7.2d, GetField<double>(control, "lastMaxCwnd"), 9);
-        Assert.InRange(GetField<double>(control, "cwnd"), 6.4d, 7.41d);
+
+        // The reduced window is 6.4. Slow start goes on from it, and the acknowledged gene has already added one gene.
+        // After slow start, four genes in flight do not use a window of six genes, so it has not grown.
+        Assert.Equal(slowStart ? 7.4d : 6.4d, GetField<double>(control, "cwnd"), 9);
 
         for (var i = 0; i < 20; i++)
         {
@@ -294,8 +352,9 @@ public class FlowControlAuditTest : IDisposable
             Assert.Equal(1, LoseEverything());
         }
 
-        Assert.Equal(2d, GetField<double>(control, "ssthresh"));
+        Assert.Equal(slowStart ? 10_000d : 2d, GetField<double>(control, "ssthresh"));
         Assert.Equal(2d, GetField<double>(control, "cwnd"));
+        Assert.Equal(slowStart, GetField<bool>(control, "slowstart"));
         DisposeGenes(genes);
 
         void Acknowledge()
@@ -311,14 +370,17 @@ public class FlowControlAuditTest : IDisposable
             Elapse(control, genes);
             var reductions = 0;
             for (var i = 0; i < 6; i++)
-            {// A small window resends a single gene per round, and the ratio exceeds the threshold with the second one.
+            {// A small window resends a single gene per round. Without a queue the ratio is taken over at least 32 genes,
+             // and it exceeds the threshold of 0.05 with the third one in a row: (1 + 0.87 + 0.87 * 0.87 - 1) / 32 = 0.051.
                 var acknowledged = GetField<bool>(control, "acknowledged");
                 var window = GetField<double>(control, "cwnd");
                 control.Process(this.sender, 0, 0);
                 if (acknowledged && !GetField<bool>(control, "acknowledged"))
                 {
                     reductions++;
-                    Assert.Equal(Math.Max(2d, window * 0.8d), GetField<double>(control, "ssthresh"), 9);
+                    var reduced = Math.Max(2d, window * 0.8d);
+                    Assert.Equal(reduced, GetField<double>(control, "cwnd"), 9);
+                    Assert.Equal(slowStart ? 10_000d : reduced, GetField<double>(control, "ssthresh"), 9);
                 }
 
                 Assert.True(GetField<double>(control, "cwnd") >= 2d);
@@ -333,6 +395,10 @@ public class FlowControlAuditTest : IDisposable
     {// One gene per millisecond, and 1.5 genes while the credit for a burst lasts.
         this.connection.AddRtt(10_000);
         ICongestionControl control = new CubicCongestionControl(this.connection);
+
+        // The capacity of a new controller is the initial window, which leaves nothing to pace. It starts with a single gene here.
+        SetField(control, "capacity", 1d);
+        SetField(control, "capacityInt", 1);
         var genes = this.SendGenes(control, 10).ToList();
         for (var i = 1; i <= 12; i++)
         {
@@ -362,6 +428,36 @@ public class FlowControlAuditTest : IDisposable
     }
 
     [Fact]
+    public void ThePacingRateFollowsTheRoundTripTimeWhileTheWindowIsNotInUse()
+    {// 0.1 genes per millisecond at first.
+        this.connection.AddRtt(100_000);
+        ICongestionControl control = new CubicCongestionControl(this.connection);
+        Assert.Equal(0.1d, GetField<double>(control, "regen"), 9);
+
+        // The round trip turns out to be much shorter, while two genes in flight do not use the window of ten.
+        for (var i = 0; i < 100; i++)
+        {
+            this.connection.AddRtt(5_000);
+        }
+
+        Assert.Equal(5_000, this.connection.SmoothedRtt);
+        var genes = this.SendGenes(control, 2);
+        for (var i = 0; i < 11; i++)
+        {// The interval of the window update ends on every 11th call.
+            control.Process(this.idleSender, 1_000, 1d);
+        }
+
+        // The window has not changed, but its pacing rate has: two genes per millisecond, and three while the credit for a burst lasts.
+        // Otherwise the first large block would be paced by the round-trip time that the connection started with.
+        Assert.False(GetField<bool>(control, "capacityLimited"));
+        Assert.Equal(10d, GetField<double>(control, "cwnd"));
+        Assert.Equal(2d, GetField<double>(control, "regen"), 9);
+        Assert.Equal(3d, GetField<double>(control, "boost"), 9);
+        Assert.Equal(3_333, GetField<long>(control, "boostMicsMax"));
+        DisposeGenes(genes);
+    }
+
+    [Fact]
     public void TheSendLoopSharesTheSenderAndParksCongestedConnections()
     {
         const int Connections = 6;
@@ -385,20 +481,22 @@ public class FlowControlAuditTest : IDisposable
 
             Assert.Equal(Connections, connections.SendList.Count);
 
-            // A new controller lets a single gene through.
-            Round();
-            Assert.All(clients, x => Assert.Equal(1, x.SendCount));
-            Assert.Equal(Connections, this.sender.SendCount);
-            Assert.Equal(Connections, connections.CongestedList.Count);
-
-            // The window of each connection allows nine more genes, but the sender has a limit per round. The connections take turns.
+            // A new controller lets the initial window of ten genes through at once, but the sender has a limit per round. The connections take turns.
             Round();
             Assert.Equal(NetConstants.SendCapacityPerRound, this.sender.SendCount);
-            Assert.Equal(Connections + NetConstants.SendCapacityPerRound, clients.Sum(x => x.SendCount));
+            Assert.Equal(NetConstants.SendCapacityPerRound, clients.Sum(x => x.SendCount));
             Assert.InRange(clients.Max(x => x.SendCount) - clients.Min(x => x.SendCount), 0, 1);
             Assert.Equal(Connections, connections.SendList.Count);
             Assert.Empty(connections.CongestedList);
 
+            // The burst is over. With genes in flight the capacity is cut to them and one more gene: each connection sends one, also those whose window allows two.
+            var sent = clients.Select(x => x.SendCount).ToArray();
+            Round();
+            Assert.Equal(sent.Select(x => x + 1), clients.Select(x => x.SendCount));
+            Assert.Equal(Connections, this.sender.SendCount);
+            Assert.Equal(Connections, connections.CongestedList.Count);
+
+            // The capacity reaches the window at the pacing rate.
             Round();
             Assert.All(clients, x => Assert.Equal(10, x.SendCount));
             Assert.All(clients, x => Assert.Equal(10, x.CongestionControl!.NumberInFlight));
@@ -526,11 +624,14 @@ public class FlowControlAuditTest : IDisposable
         Assert.Equal(5_000, this.connection.MinimumRtt);
     }
 
-    [Fact]
-    public void RepeatedLossNeverClosesTheWindow()
+    [Theory]
+    [InlineData(true)] // Slow start with the initial window, or a smaller one: its threshold stays at the maximum, and slow start goes on from the reduced window.
+    [InlineData(false)] // After slow start the threshold follows the window.
+    public void RepeatedLossNeverClosesTheWindow(bool slowStart)
     {
         this.connection.AddRtt(5_000);
         ICongestionControl control = new CubicCongestionControl(this.connection);
+        SetField(control, "slowstart", slowStart);
         var genes = this.SendGenes(control, 4);
         for (var round = 1; round <= 10; round++)
         {
@@ -538,14 +639,16 @@ public class FlowControlAuditTest : IDisposable
             SetField(control, "acknowledged", true); // Stands for an acknowledgement between two loss events.
             Elapse(control, genes);
             for (var i = 0; i < 6; i++)
-            {// A small window resends a single gene per round, and the ratio exceeds the threshold with the second one.
+            {// A small window resends a single gene per round. Without a queue the ratio is taken over at least 32 genes,
+             // and it exceeds the threshold of 0.05 with the third one in a row: (1 + 0.87 + 0.87 * 0.87 - 1) / 32 = 0.051.
                 control.Process(this.sender, 0, 0);
             }
 
             // 8, 6.4, 5.12, 4.096, 3.2768, 2.62144, 2.097152, 2, 2, 2
             var window = GetField<double>(control, "cwnd");
             Assert.Equal(Math.Max(2d, 10d * Math.Pow(0.8d, round)), window, 6);
-            Assert.Equal(window, GetField<double>(control, "ssthresh"));
+            Assert.Equal(slowStart ? 10_000d : window, GetField<double>(control, "ssthresh"));
+            Assert.Equal(slowStart, GetField<bool>(control, "slowstart"));
         }
 
         Assert.Equal(2d, GetField<double>(control, "cwnd"));
@@ -569,6 +672,9 @@ public class FlowControlAuditTest : IDisposable
         ICongestionControl control = new CubicCongestionControl(this.connection);
 
         // Two genes per millisecond: one round-trip time fills the window.
+        // The capacity of a new controller is already the initial window, so it starts with a single gene here.
+        SetField(control, "capacity", 1d);
+        SetField(control, "capacityInt", 1);
         var genes = this.SendGenes(control, 10);
         control.Process(this.idleSender, 5_000, 5d);
         Assert.Equal(10d, GetField<double>(control, "capacity"));
@@ -585,15 +691,19 @@ public class FlowControlAuditTest : IDisposable
         Elapse(control, lost);
         Process(this.sender, 1);
         Assert.Equal(4, this.connection.ResendCount);
-        Process(this.sender, 1);
+
+        // The next call counts the loss. It cannot send: if this test is interrupted here for longer than the timeout, the genes are not resent again.
+        // A second round without an acknowledgement would be an interruption of the path, after which slow start goes on.
+        Process(this.idleSender, 1);
         Assert.Equal(16d, GetField<double>(control, "cwnd"));
         Assert.Equal(16d, GetField<double>(control, "ssthresh"));
 
         // Ten acknowledgements again, but the window follows the cubic curve towards the last maximum: 20 - 0.4 * (2.2 s)^3 = 17.
+        // Eight genes are in flight meanwhile: the window grows only while it is in use, which is half of it as long as slow start has not ended.
         Assert.All(lost, x => Assert.Null(x.Dispose(true)));
-        genes = this.SendGenes(control, 6);
+        genes = this.SendGenes(control, 8);
         Process(this.idleSender, 1);
-        Assert.All(genes, x => Assert.NotNull(x.Dispose(true)));
+        Assert.All(genes.Take(6), x => Assert.NotNull(x.Dispose(true)));
         for (var i = 0; i < 11 && GetField<double>(control, "cwnd") == 16d; i++)
         {
             Process(this.idleSender, 1);
@@ -601,6 +711,7 @@ public class FlowControlAuditTest : IDisposable
 
         Assert.False(GetField<bool>(control, "slowstart"));
         Assert.InRange(GetField<double>(control, "cwnd"), 16.01d, 17.99d);
+        DisposeGenes(genes);
 
         void Process(NetSender netSender, int count)
         {
@@ -621,6 +732,7 @@ public class FlowControlAuditTest : IDisposable
         SetField(control, "ssthresh", 5_000d);
         var genes = this.SendGenes(control, 10);
         control.Process(this.idleSender, 0, 0);
+        SetField(control, "capacityLimited", true); // The window grows only while it is in use, which would take 8,750 genes in flight (7/8 of it).
         Assert.All(genes, x => Assert.NotNull(x.Dispose(true)));
         for (var i = 0; i < 10; i++)
         {
@@ -631,8 +743,10 @@ public class FlowControlAuditTest : IDisposable
         Assert.Equal(10_000d, GetField<double>(control, "cwnd"));
     }
 
-    [Fact]
-    public void SlowStartEndsWhenTheRoundTripTimeRises()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARisingRoundTripTimeEndsSlowStartOnlyWhenItLasts(bool lasts)
     {
         this.connection.AddRtt(5_000);
         ICongestionControl control = new CubicCongestionControl(this.connection);
@@ -654,14 +768,54 @@ public class FlowControlAuditTest : IDisposable
         Assert.True(GetField<bool>(control, "slowstart"));
         Assert.Equal(13_000, GetField<int>(control, "previousMinRtt"));
 
-        // The queue of the path is filling: the shortest round trip has become 4 milliseconds longer.
-        Round(17_000, 8);
-        Assert.False(GetField<bool>(control, "slowstart"));
-        Assert.Equal(16d, GetField<double>(control, "cwnd"));
+        // The queue of the path may be filling: the shortest round trip has become 4 milliseconds longer.
+        // Slow start does not end yet. It goes on conservatively, with a quarter of a gene per acknowledgement: 16 + 8 / 4.
+        Round(17_000, 8, 8);
+        Assert.True(GetField<bool>(control, "slowstart"));
+        Assert.Equal(17_000, GetField<int>(control, "cssBaselineMinRtt"));
+        Assert.Equal(2, GetField<int>(control, "cssRounds")); // The round of the increase is the first one.
+        Assert.Equal(18d, GetField<double>(control, "cwnd"));
+
+        if (lasts)
+        {// The round trip stays that long: conservative slow start continues for three more rounds, and its fifth round ends slow start.
+            for (var round = 2; round <= 4; round++)
+            {
+                Round(17_000, 8, 8);
+                Assert.True(GetField<bool>(control, "slowstart"));
+                Assert.Equal(round + 1, GetField<int>(control, "cssRounds"));
+                Assert.Equal(16d + (round * 2d), GetField<double>(control, "cwnd"));
+            }
+
+            Round(17_000, 8);
+            Assert.False(GetField<bool>(control, "slowstart"));
+            Assert.Equal(0, GetField<int>(control, "cssRounds"));
+            Assert.Equal(24d, GetField<double>(control, "cwnd"));
+        }
+        else
+        {// One millisecond less than at the increase: it came from jitter, not from a queue. Slow start resumes with a gene per acknowledgement: 18 + 8.
+            Round(16_000, 8, 8);
+            Assert.Equal(0, GetField<int>(control, "cssRounds"));
+            Assert.Equal(26d, GetField<double>(control, "cwnd"));
+            for (var round = 0; round < 6; round++)
+            {// The rounds of conservative slow start do not count any more.
+                Round(16_000, 8);
+                Assert.True(GetField<bool>(control, "slowstart"));
+                Assert.Equal(0, GetField<int>(control, "cssRounds"));
+            }
+
+            Assert.Equal(26d, GetField<double>(control, "cwnd"));
+        }
+
         DisposeGenes(genes);
 
-        void Round(int rttMics, int samples)
+        void Round(int rttMics, int samples, int acknowledged = 0)
         {
+            for (var i = 0; i < acknowledged; i++)
+            {// Another gene takes the place of the acknowledged one, so that the window stays in use.
+                Assert.NotNull(genes[i].Dispose(true));
+                genes[i] = this.SendGenes(control, 1)[0];
+            }
+
             control.AddRtt(rttMics + 50_000); // The shortest one counts.
             for (var i = 1; i < samples; i++)
             {
@@ -678,15 +832,28 @@ public class FlowControlAuditTest : IDisposable
     }
 
     [Theory]
-    [InlineData(5, 1, false)] // (1 - 1) / 4.5: a single loss does not count.
-    [InlineData(40, 2, false)] // (2 - 1) / 35.1 = 0.029
-    [InlineData(16, 2, true)] // (2 - 1) / 14.2 = 0.070
-    [InlineData(20, 4, true)] // (4 - 1) / 17.9 = 0.17
-    public void OnlyRepeatedLossReducesTheWindow(int total, int lost, bool reduced)
+    [InlineData(5, 1, false, false)] // (1 - 1) / 32: a single loss does not count.
+    [InlineData(5, 1, true, false)] // (1 - 1) / 4.5
+    [InlineData(40, 2, false, false)] // (2 - 1) / 35.1 = 0.029
+    [InlineData(16, 2, false, false)] // (2 - 1) / 32 = 0.031: without a queue on the path, the ratio is taken over at least 32 genes.
+    [InlineData(16, 3, false, true)] // (3 - 1) / 32 = 0.063
+    [InlineData(20, 4, false, true)] // (4 - 1) / 32 = 0.094
+    [InlineData(40, 3, false, true)] // (3 - 1) / 35.2 = 0.057: more than 32 genes count as they are.
+    [InlineData(16, 2, true, true)] // (2 - 1) / 14.2 = 0.070: the queue of the path is filling, so the genes of a small window count as they are.
+    public void OnlyRepeatedLossReducesTheWindow(int total, int lost, bool queue, bool reduced)
     {
         this.connection.AddRtt(5_000);
         ICongestionControl control = new CubicCongestionControl(this.connection);
         SetField(control, "cwnd", 20d); // Above the lower limit for a lossy path.
+        if (queue)
+        {// The round trips have become much longer than the shortest one: 28 milliseconds instead of 5.
+         // The controller has been created before, so that it still resends every lost gene in the same round.
+            for (var i = 0; i < 20; i++)
+            {
+                this.connection.AddRtt(30_000);
+            }
+        }
+
         var genes = this.SendGenes(control, total);
         Assert.All(genes.Take(total - lost), x => Assert.NotNull(x.Dispose(true)));
         var lostGenes = genes.Skip(total - lost).ToArray();
@@ -706,15 +873,20 @@ public class FlowControlAuditTest : IDisposable
     }
 
     [Theory]
-    [InlineData(100, 80, 20, false, 80)] // Every loss event reduces a large window.
-    [InlineData(12, 80, 20, false, 10)] // Without a queue on the path, enough genes stay in flight to detect the next loss.
-    [InlineData(10, 80, 20, false, 10)]
-    [InlineData(5, 80, 20, false, 5)] // A loss does not raise the window.
-    [InlineData(12, 80, 20, true, 9.6)] // The path is congested: the round-trip time grows before the queue overflows.
-    [InlineData(2.1, 80, 20, true, 2)]
-    [InlineData(12, 40, 60, false, 9.6)] // Most genes are lost: the path is interrupted, or its rate is very low.
-    [InlineData(2.1, 0, 60, false, 2)]
-    public void ALossyPathKeepsTheInitialWindow(double window, double delivered, double lost, bool queue, double expected)
+    [InlineData(100, 80, 20, false, true, 80, 80)] // Every loss event reduces a large window.
+    [InlineData(12, 80, 20, false, true, 10, 10)] // Without a queue on the path, enough genes stay in flight to detect the next loss.
+    [InlineData(10, 80, 20, false, true, 10, 10_000)] // Slow start has not looked for the capacity while the window is the initial one: the loss does not end it.
+    [InlineData(5, 80, 20, false, true, 5, 10_000)] // A loss does not raise the window.
+    [InlineData(12, 80, 20, true, true, 9.6, 9.6)] // The path is congested: the round-trip time grows before the queue overflows.
+    [InlineData(10, 80, 20, true, true, 8, 10_000)] // Also with a queue signal, which jitter sets as well: the loss does not end slow start at the initial window.
+    [InlineData(2.1, 80, 20, true, true, 2, 10_000)]
+    [InlineData(12, 40, 60, false, true, 9.6, 9.6)] // Most genes are lost: the path is interrupted, or its rate is very low.
+    [InlineData(2.1, 0, 60, false, true, 2, 10_000)]
+    [InlineData(10, 80, 20, false, false, 10, 10)] // After slow start the threshold follows the window, whatever its size.
+    [InlineData(5, 80, 20, false, false, 5, 5)]
+    [InlineData(2.1, 80, 20, true, false, 2, 2)]
+    [InlineData(2.1, 0, 60, false, false, 2, 2)]
+    public void ALossyPathKeepsTheInitialWindow(double window, double delivered, double lost, bool queue, bool slowStart, double expected, double threshold)
     {
         this.connection.AddRtt(50_000);
         for (var i = 0; i < 20; i++)
@@ -723,18 +895,20 @@ public class FlowControlAuditTest : IDisposable
         }
 
         ICongestionControl control = new CubicCongestionControl(this.connection);
+        SetField(control, "slowstart", slowStart);
         SetField(control, "cwnd", window);
         SetField(control, "positiveFactor", delivered);
         SetField(control, "negativeFactor", lost);
         control.Process(this.idleSender, 0, 0);
         Assert.Equal(expected, GetField<double>(control, "cwnd"), 9);
-        Assert.Equal(expected, GetField<double>(control, "ssthresh"), 9);
+        Assert.Equal(threshold, GetField<double>(control, "ssthresh"), 9);
 
         // The next loss before an acknowledgement belongs to the same event.
         SetField(control, "refractoryMics", 0L);
         SetField(control, "negativeFactor", 100d);
         control.Process(this.idleSender, 0, 0);
         Assert.Equal(expected, GetField<double>(control, "cwnd"), 9);
+        Assert.Equal(threshold, GetField<double>(control, "ssthresh"), 9);
     }
 
     [Theory]
@@ -792,16 +966,14 @@ public class FlowControlAuditTest : IDisposable
         Assert.Equal(NetTransmissionMode.Block, transmission.Mode);
         ICongestionControl control = Assert.IsType<CubicCongestionControl>(client.CongestionControl);
 
-        // A new controller lets a single gene through.
-        Assert.Equal(1, Send());
-        Assert.Equal(1, client.SendCount);
-
-        // 0.1 genes per millisecond: the capacity reaches the window of 10 genes.
-        control.Process(this.idleSender, 200_000, 200d);
-        Assert.Equal(9, Send());
+        // A new controller lets the initial window of 10 genes through at once.
+        Assert.Equal(10, Send());
+        Assert.Equal(10, client.SendCount);
         Assert.Equal(10, control.NumberInFlight);
 
         // Time alone does not open the window.
+        control.Process(this.idleSender, 200_000, 200d);
+        Assert.Equal(0, Send());
         control.Process(this.idleSender, 200_000, 200d);
         Assert.Equal(0, Send());
         Assert.Equal(10, client.SendCount);

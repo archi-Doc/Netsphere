@@ -100,7 +100,8 @@ public class ConnectionTerminal
         {
             if (!clientConnection.IsDisposed)
             {
-                if (GetCleanAction(clientConnection, systemCurrentMics, 0) != CleanAction.None)
+                if (clientConnection.IsOpeningKnockPending ||
+                    GetCleanAction(clientConnection, systemCurrentMics, 0) != CleanAction.None)
                 {
                     clientToChange.Add(clientConnection);
                 }
@@ -109,6 +110,7 @@ public class ConnectionTerminal
             }
         }
 
+        List<(Connection Connection, ClosedRequests Closed)>? oppositeToClose = default;
         using (this.clientConnections.LockObject.EnterScope())
         {
             foreach (var clientConnection in clientToChange)
@@ -122,9 +124,11 @@ public class ConnectionTerminal
                 if (action == CleanAction.Close)
                 {// Open -> Closed
                     clientConnection.Logger.GetWriter(LogLevel.Debug)?.Write($"{clientConnection.ConnectionIdText} Close (unused)");
-                    clientConnection.SendCloseFrame();
-                    clientConnection.ChangeStateInternal(Connection.State.Closed);
-                    clientConnection.CloseTransmissions();
+                    var closed = CloseSide(clientConnection, true);
+                    if (clientConnection.OppositeConnection is { } opposite)
+                    {// The peer releases both sides after the close frame, so this node closes them together, too.
+                        (oppositeToClose ??= new()).Add((opposite, closed));
+                    }
                 }
                 else if (action == CleanAction.Dispose)
                 {// Closed -> Dispose
@@ -133,6 +137,18 @@ public class ConnectionTerminal
                     clientConnection.ChangeStateInternal(Connection.State.Disposed);
                     clientConnection.Goshujin = null;
                 }
+                else
+                {
+                    clientConnection.SendOpeningKnock();
+                }
+            }
+        }
+
+        if (oppositeToClose is not null)
+        {// The locks of both sides are never held together.
+            foreach (var x in oppositeToClose)
+            {
+                this.CloseOppositeSide(x.Connection, true, x.Closed);
             }
         }
 
@@ -177,9 +193,7 @@ public class ConnectionTerminal
                 if (action == CleanAction.Close)
                 {// Open -> Closed
                     serverConnection.Logger.GetWriter(LogLevel.Debug)?.Write($"{serverConnection.ConnectionIdText} Close (unused)");
-                    serverConnection.SendCloseFrame();
-                    serverConnection.ChangeStateInternal(Connection.State.Closed);
-                    serverConnection.CloseTransmissions();
+                    CloseSide(serverConnection, true);
                 }
                 else if (action == CleanAction.Dispose)
                 {// Closed -> Dispose
@@ -232,7 +246,7 @@ public class ConnectionTerminal
         // Create a new connection
         var packet = new ConnectPacket(publicKey, node.PublicKey.GetHashCode(), default);
         var handshakeAddress = targetNumberOfRelays > 0 ? new NetAddress(endPoint) : node.Address;
-        var t = await this.packetTerminal.SendAndReceive<ConnectPacket, ConnectPacketResponse>(handshakeAddress, packet, targetNumberOfRelays, default, endpointResolution, incomingRelay).ConfigureAwait(false); // < 0: target
+        var t = await this.packetTerminal.SendAndReceiveCore<ConnectPacket, ConnectPacketResponse>(handshakeAddress, packet, targetNumberOfRelays, default, endpointResolution, incomingRelay, true).ConfigureAwait(false); // < 0: target
         if (t.Value is null)
         {
             return default;
@@ -245,8 +259,13 @@ public class ConnectionTerminal
         }
 
         newConnection.MinimumNumberOfRelays = targetNumberOfRelays;
+        newConnection.IsRelayControl = true;
         newConnection.UseIncomingRelay = incomingRelay;
-        newConnection.AddRtt(t.RttMics);
+        if (t.RttMics != PacketTerminal.UnknownRttMics)
+        {// A handshake that was sent again with the same packet id does not tell which attempt was answered. The connection then starts with the defaults, like a server connection.
+            newConnection.AddRtt(t.RttMics);
+        }
+
         using (this.clientConnections.LockObject.EnterScope())
         {// ConnectionStateCode
             if (this.terminating || this.IsClosingRelayedConnections(incomingRelay) ||
@@ -321,7 +340,9 @@ public class ConnectionTerminal
                 foreach (var x in this.clientConnections.DestinationEndpointChain.Enumerate(endPoint))
                 {
                     if (x.IsReverse || // It belongs to a connection of the peer, and disposing it would close that connection.
+                        x.IsRelayControl || // It belongs to a relay circuit, which changes its route and closes it without regard to other users.
                         x.IsUnresponsive || // The peer may have lost the connection. Without a new handshake, every request would time out as long as the application keeps trying.
+                        (x.IsClosed && x.ClosedMics + NetConstants.ConnectionClosedToDisposalMics < Mics.FastSystem) || // The peer releases its side after this time. The connection can be kept longer here, for example for the reader of a stream that was received before.
                         x.MinimumNumberOfRelays < minimumNumberOfRelays ||
                         !x.DestinationNode.PublicKey.Equals(node.PublicKey))
                     {
@@ -341,7 +362,15 @@ public class ConnectionTerminal
                 {
                     Debug.Assert(!connection.IsDisposed);
                     connection.IncrementOpenCount();
-                    connection.ChangeStateInternal(Connection.State.Open);
+                    if (connection.IsClosed)
+                    {
+                        connection.OpenAgain();
+                    }
+                    else
+                    {
+                        connection.KeepOpen();
+                    }
+
                     return connection;
                 }
 
@@ -353,10 +382,10 @@ public class ConnectionTerminal
         }
 
         // Create a new connection
-        var sourceNetNode = this.netStats.OwnNetNode?.Address.IsValidIpv4AndIpv6 == true ? this.netStats.OwnNetNode : default;
+        var sourceNetNode = this.GetSourceNode(minimumNumberOfRelays);
         var packet = new ConnectPacket(publicKey, node.PublicKey.GetHashCode(), sourceNetNode);
         var handshakeAddress = minimumNumberOfRelays > 0 ? new NetAddress(endPoint) : node.Address;
-        var t = await this.packetTerminal.SendAndReceive<ConnectPacket, ConnectPacketResponse>(handshakeAddress, packet, minimumNumberOfRelays, default, endpointResolution).ConfigureAwait(false); // Use the same address family as endPoint; the server binds the connection to the handshake's source.
+        var t = await this.packetTerminal.SendAndReceiveCore<ConnectPacket, ConnectPacketResponse>(handshakeAddress, packet, minimumNumberOfRelays, default, endpointResolution, false, true).ConfigureAwait(false); // Use the same address family as endPoint; the server binds the connection to the handshake's source.
         var response = t.Value;
         if (response is null)
         {
@@ -379,7 +408,11 @@ public class ConnectionTerminal
         }
 
         newConnection.MinimumNumberOfRelays = minimumNumberOfRelays;
-        newConnection.AddRtt(t.RttMics);
+        if (t.RttMics != PacketTerminal.UnknownRttMics)
+        {// A handshake that was sent again with the same packet id does not tell which attempt was answered. The connection then starts with the defaults, like a server connection.
+            newConnection.AddRtt(t.RttMics);
+        }
+
         using (this.clientConnections.LockObject.EnterScope())
         {// ConnectionStateCode
             if (this.terminating || (relayKey is not null &&
@@ -393,6 +426,12 @@ public class ConnectionTerminal
         }
 
         return newConnection;
+    }
+
+    internal NetNode? GetSourceNode(int minimumNumberOfRelays)
+    {// The node that a connect packet names as its sender: the address and the public key of this node, in plaintext.
+        // A relayed connection hides both from the server and from the last relay, and the server could not use them: it sees another key and the address of the relay.
+        return minimumNumberOfRelays == 0 && this.netStats.OwnNetNode is { } own && own.Address.IsValidIpv4AndIpv6 ? own : default;
     }
 
     internal void CloseRelayedConnections(bool incoming = false)
@@ -565,7 +604,6 @@ public class ConnectionTerminal
         clientSeedKey.GetEncryptionPublicKeySpan().CopyTo(span);
         span = span.Slice(CryptoBox.PublicKeySize);
         serverPublicKey.AsSpan().CopyTo(span);
-        span = span.Slice(CryptoBox.PublicKeySize);
         Blake2B.Get512Span(buffer, embryo);
 
         var connectionId = BitConverter.ToUInt64(embryo.AsSpan(0));
@@ -608,7 +646,6 @@ public class ConnectionTerminal
         p.ClientPublicKey.AsSpan().CopyTo(span);
         span = span.Slice(CryptoBox.PublicKeySize);
         this.NetTerminal.NodeSeedKey.GetEncryptionPublicKeySpan().CopyTo(span);
-        span = span.Slice(CryptoBox.PublicKeySize);
         Blake2B.Get512Span(buffer, embryo);
 
         var connectionId = BitConverter.ToUInt64(embryo.AsSpan(0));
@@ -618,6 +655,16 @@ public class ConnectionTerminal
         if (relayNumber > 0)
         {
             connection.UseIncomingRelay = incomingRelay;
+        }
+
+        if (relayNumber == 0 &&
+            !this.netStats.NodeControl.HasSufficientActiveNodes &&
+            p.SourceNode is { } sourceNode &&
+            sourceNode.PublicKey.Equals(p.ClientPublicKey) &&
+            sourceNode.Address.Equals(endPoint.EndPoint))
+        {// The source node is unauthenticated plaintext; accept it only when it describes the sender's own key and address.
+            // It is not recorded yet: the sender has not shown that it holds the key, and the address of a datagram can be forged. The first authenticated packet of the connection confirms it.
+            connection.SourceNode = sourceNode;
         }
 
         bool accepted;
@@ -645,14 +692,6 @@ public class ConnectionTerminal
             return false;
         }
 
-        if (!this.netStats.NodeControl.HasSufficientActiveNodes &&
-            p.SourceNode is { } sourceNode &&
-            sourceNode.PublicKey.Equals(p.ClientPublicKey) &&
-            sourceNode.Address.Equals(endPoint.EndPoint))
-        {// The source node is unauthenticated plaintext; accept it only when it describes the sender's own key and address.
-            this.netStats.NodeControl.TryAddActiveNode(sourceNode);
-        }
-
         /*if (this.netStats.NodeControl.RestorationNode is null)
         {
             this.netStats.NodeControl.RestorationNode = node;
@@ -661,86 +700,75 @@ public class ConnectionTerminal
         return true;
     }
 
-    internal void CloseInternal(Connection connection, bool sendCloseFrame, bool releaseReference = false)
+    /// <summary>
+    /// Closes a connection, and with it the opposite side of a bidirectional connection.
+    /// </summary>
+    /// <param name="connection">One side of the connection.</param>
+    /// <param name="sendCloseFrame">Whether to tell the peer.</param>
+    /// <param name="releaseReference">Whether to release a reference of a client connection. The connection is closed if it was the last one.</param>
+    /// <param name="closedByPeer">The requests that a close frame of the peer has named. The default value if there is no frame, or if it names none.</param>
+    internal void CloseInternal(Connection connection, bool sendCloseFrame, bool releaseReference = false, ClosedRequests closedByPeer = default)
     {
-        if (connection is ClientConnection clientConnection &&
-            clientConnection.Goshujin is { } g)
+        if (GetOwnerLock(connection) is not { } lockObject)
         {
-            ServerConnection? bidirectionalConnection;
-            using (g.LockObject.EnterScope())
+            connection.CloseTransmissions();
+            return;
+        }
+
+        Connection? opposite;
+        ClosedRequests closed;
+        using (lockObject.EnterScope())
+        {
+            if (releaseReference && connection is ClientConnection clientConnection)
             {
-                if (releaseReference && clientConnection.DecrementOpenCount() > 0)
+                if (clientConnection.DecrementOpenCount() > 0)
                 {
                     return;
                 }
 
-                if (releaseReference)
-                {// Clamp a count made negative by redundant Dispose calls. A forced close keeps the count: holders still own their
-                 // references, and resetting it would let a stale Dispose close the connection after Connect() has reused it.
-                    clientConnection.SetOpenCount(0);
-                }
-
-                if (connection.CurrentState == Connection.State.Open)
-                {// Open -> Close
-                    connection.Logger.GetWriter(LogLevel.Debug)?.Write($"{connection.ConnectionIdText} Open -> Closed, SendCloseFrame {sendCloseFrame}");
-
-                    if (sendCloseFrame)
-                    {
-                        clientConnection.SendCloseFrame();
-                    }
-
-                    clientConnection.ChangeStateInternal(Connection.State.Closed);
-                }
-
-                connection.CloseTransmissions();
-
-                bidirectionalConnection = clientConnection.DetachBidirectionalConnection();
-                if (bidirectionalConnection is not null && !bidirectionalConnection.TryClearBidirectionalConnection(clientConnection))
-                {
-                    bidirectionalConnection = null;
-                }
+                // Clamp a count made negative by redundant Dispose calls. A forced close keeps the count: holders still own their
+                // references, and resetting it would let a stale Dispose close the connection after Connect() has reused it.
+                clientConnection.SetOpenCount(0);
             }
 
-            if (bidirectionalConnection is not null)
+            if (closedByPeer != default && connection.IsOpenedAgainSince(closedByPeer))
             {
-                this.CloseInternal(bidirectionalConnection, sendCloseFrame);
+                return;
             }
+
+            closed = CloseSide(connection, sendCloseFrame);
+            opposite = connection.OppositeConnection; // Both sides stay linked, because they always belong together: the next requests can open one of them or both again.
         }
-        else if (connection is ServerConnection serverConnection &&
-            serverConnection.Goshujin is { } g2)
-        {
-            ClientConnection? bidirectionalConnection;
-            using (g2.LockObject.EnterScope())
-            {
-                if (connection.CurrentState == Connection.State.Open)
-                {// Open -> Close
-                    connection.Logger.GetWriter(LogLevel.Debug)?.Write($"{connection.ConnectionIdText} Open -> Closed, SendCloseFrame {sendCloseFrame}");
 
-                    if (sendCloseFrame)
-                    {
-                        serverConnection.SendCloseFrame();
-                    }
-
-                    serverConnection.ChangeStateInternal(Connection.State.Closed);
-                }
-
-                connection.CloseTransmissions();
-
-                bidirectionalConnection = serverConnection.DetachBidirectionalConnection();
-                if (bidirectionalConnection is not null && !bidirectionalConnection.TryClearBidirectionalConnection(serverConnection))
-                {
-                    bidirectionalConnection = null;
-                }
-            }
-
-            if (bidirectionalConnection is not null)
-            {
-                this.CloseInternal(bidirectionalConnection, sendCloseFrame);
-            }
+        if (opposite is not null)
+        {// The locks of both sides are never held together.
+            this.CloseOppositeSide(opposite, sendCloseFrame, closed);
         }
-        else
+    }
+
+    /// <summary>
+    /// Closes the opposite side of a connection that has just been closed, unless the connection was opened again in the meantime.
+    /// </summary>
+    /// <param name="connection">The opposite side.</param>
+    /// <param name="sendCloseFrame">Whether to tell the peer.</param>
+    /// <param name="closed">The requests of both sides that have ended with the closing.</param>
+    internal void CloseOppositeSide(Connection connection, bool sendCloseFrame, ClosedRequests closed)
+    {
+        if (GetOwnerLock(connection) is not { } lockObject)
         {
             connection.CloseTransmissions();
+            return;
+        }
+
+        using (lockObject.EnterScope())
+        {
+            if (connection.OppositeConnection is { IsOpen: true })
+            {// The connection was opened again, and this side belongs to it. Only the earlier requests end.
+                connection.CloseEarlierTransmissions(closed.GetLastId(connection));
+                return;
+            }
+
+            CloseSide(connection, sendCloseFrame, closed);
         }
     }
 
@@ -895,6 +923,35 @@ public class ConnectionTerminal
         return errors is null ? Task.CompletedTask : Task.FromException(new AggregateException(errors));
     }
 
+    private static ClosedRequests CloseSide(Connection connection, bool sendCloseFrame)
+    {// lock (this.clientConnections.SyncObject) or lock (this.serverConnections.SyncObject)
+        // The opposite side is closed already, or right after this one. So the close frame names its requests, too.
+        return CloseSide(connection, sendCloseFrame, connection.OppositeConnection is { } opposite ? default(ClosedRequests).Add(opposite) : default);
+    }
+
+    private static ClosedRequests CloseSide(Connection connection, bool sendCloseFrame, ClosedRequests closed)
+    {// lock (this.clientConnections.SyncObject) or lock (this.serverConnections.SyncObject). closed: the requests of the opposite side.
+        var isOpen = connection.IsOpen;
+        if (isOpen)
+        {// Open -> Close
+            connection.Logger.GetWriter(LogLevel.Debug)?.Write($"{connection.ConnectionIdText} Open -> Closed, SendCloseFrame {sendCloseFrame}");
+            connection.ChangeStateInternal(Connection.State.Closed);
+            Interlocked.MemoryBarrier(); // The callers read the opposite side after the change of the state: see PrepareBidirectionalConnection().
+        }
+
+        closed = closed.Add(connection); // After the change of the state: no further request is created.
+        if (isOpen && sendCloseFrame)
+        {
+            connection.SendCloseFrame(closed);
+        }
+
+        connection.CloseTransmissions();
+        return closed;
+    }
+
+    private static SemaphoreLock? GetOwnerLock(Connection connection)
+        => connection is ClientConnection client ? client.Goshujin?.LockObject : (connection as ServerConnection)?.Goshujin?.LockObject;
+
     private static List<Exception>? DisposeConnections(IEnumerable<Connection> connections)
     {
         List<Exception>? errors = null;
@@ -943,13 +1000,25 @@ public class ConnectionTerminal
     {
         if (connection.IsOpen)
         {
+            if (connection.IsServer && connection.OppositeConnection is { IsOpen: true })
+            {// Both sides of a bidirectional connection are closed together, because every packet keeps both of them open. The client side decides.
+                return CleanAction.None;
+            }
+
             var retentionMics = connection.Agreement.MinimumConnectionRetentionMics;
             if (connection.MayHaveRequestInProgress)
             {// No packet is exchanged while a request handler runs. Closing the connection would fail the request before its own timeout.
                 retentionMics = Math.Max(retentionMics, connection.MaxIdleTransmissionMics);
             }
 
-            if (systemCurrentMics - connection.LastEventMics > retentionMics)
+            var idleMics = systemCurrentMics - connection.LastEventMics;
+            if (connection.IsServer != connection.IsOppositeSide)
+            {// This node has accepted the connection. The node that has connected closes an idle connection first: the close frame of this node could cross a request,
+                // which would be executed here, although the caller gets Closed and sends it again on the next connection.
+                idleMics -= NetConstants.AcceptedConnectionMarginMics;
+            }
+
+            if (idleMics > retentionMics)
             {// Not a sum, because a very long retention would overflow and close the connection at once.
                 return CleanAction.Close;
             }
@@ -960,8 +1029,10 @@ public class ConnectionTerminal
         }
         else if (connection.IsClosed)
         {
-            if (connection.LastEventMics + NetConstants.ConnectionClosedToDisposalMics + additionalDisposalMics < systemCurrentMics)
-            {
+            if (connection.OppositeConnection is not { IsOpen: true } && // Otherwise the peer can still use this direction, and its next request opens this side.
+                connection.LastEventMics + NetConstants.ConnectionClosedToDisposalMics + additionalDisposalMics < systemCurrentMics &&
+                !connection.HasReadableStream(systemCurrentMics))
+            {// Disposal ends every stream, so it waits for a reader that still consumes the data of a stream that was received before the connection was closed.
                 return CleanAction.Dispose;
             }
         }

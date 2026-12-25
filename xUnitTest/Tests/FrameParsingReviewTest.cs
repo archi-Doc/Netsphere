@@ -11,7 +11,8 @@ using Xunit;
 namespace xUnitTest.NetsphereTest;
 
 /// <summary>
-/// Truncated and inconsistent frames of a connected peer are ignored: nothing is acknowledged, created, or kept.
+/// Truncated and inconsistent frames of a connected peer are ignored: nothing is acknowledged, created, or kept.<br/>
+/// A following gene of an unknown transmission is different on a server: its first gene may still arrive, so it is kept for a while.
 /// </summary>
 [Collection(NetFixtureCollection.Name)]
 public class FrameParsingReviewTest
@@ -94,7 +95,44 @@ public class FrameParsingReviewTest
     {
         using var client = this.CreateConnection();
         using var server = new ServerConnection(client);
-        this.Receive(server, frame);
+        if (frame == Frame.FollowingGeneOfUnknownTransmission)
+        {// Not malformed for a server: the first gene, which creates the transmission, may have been overtaken by this one.
+         // The gene waits for it and keeps the frame rented meanwhile. Nothing is created or acknowledged, and nothing leaks.
+            var packet = CreateFollowingGene(TransmissionId + 1, 1);
+            try
+            {
+                server.ProcessReceive_FollowingGene(packet);
+                Assert.Equal(1, GetEarlyGeneCount(server));
+                Assert.Equal(2, packet.Owner!.ReferenceCount);
+
+                // The clean-up releases the gene when it has waited for 2 seconds, and not after 1 second.
+                ElapseEarlyGenes(server, 1_000_000);
+                server.CleanTransmission();
+                Assert.Equal(1, GetEarlyGeneCount(server));
+                Assert.Equal(2, packet.Owner.ReferenceCount);
+                ElapseEarlyGenes(server, 1_000_001);
+                server.CleanTransmission();
+                Assert.Equal(0, GetEarlyGeneCount(server));
+                Assert.Equal(1, packet.Owner.ReferenceCount);
+
+                // Closing the connection releases a gene that still waits.
+                server.ProcessReceive_FollowingGene(packet);
+                Assert.Equal(1, GetEarlyGeneCount(server));
+                Assert.Equal(2, packet.Owner.ReferenceCount);
+                server.Dispose();
+                Assert.Equal(0, GetEarlyGeneCount(server));
+                Assert.Equal(1, packet.Owner.ReferenceCount);
+            }
+            finally
+            {
+                packet.Return();
+            }
+        }
+        else
+        {
+            this.Receive(server, frame);
+        }
+
         Assert.Equal(0, server.ReceiveTransmissionsCount);
         Assert.Null(server.AckQueue);
     }
@@ -208,6 +246,21 @@ public class FrameParsingReviewTest
         BitConverter.TryWriteBytes(span, transmissionId);
         BitConverter.TryWriteBytes(span.Slice(4), 100);
         return packet;
+    }
+
+    private static int GetEarlyGeneCount(Connection connection)
+        => (int)typeof(Connection).GetField("earlyGeneCount", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(connection)!;
+
+    private static void ElapseEarlyGenes(Connection connection, long mics)
+    {// Moves the arrival of the genes that wait for their first gene into the past.
+        var genes = (Array)typeof(Connection).GetField("earlyGenes", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(connection)!;
+        for (var i = 0; i < genes.Length; i++)
+        {
+            var gene = genes.GetValue(i)!; // A copy of the structure.
+            var field = gene.GetType().GetField("ReceivedMics")!;
+            field.SetValue(gene, (long)field.GetValue(gene)! - mics);
+            genes.SetValue(gene, i);
+        }
     }
 
     private void Receive(Connection connection, Frame frame)

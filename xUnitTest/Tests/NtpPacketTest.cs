@@ -78,6 +78,26 @@ public class NtpPacketTest
     }
 
     [Fact]
+    public void ReadsTheClockOfTheServer()
+    {
+        var request = NtpPacket.CreateSendPacket().PacketData;
+        var data = new byte[48];
+        data[3] = unchecked((byte)-6);
+        request.AsSpan(40, 8).CopyTo(data.AsSpan(24)); // The time at which the request was sent.
+        foreach (var x in new[] { 16, 32, 40, })
+        {// The clock of the server is an hour ahead.
+            request.AsSpan(40, 8).CopyTo(data.AsSpan(x));
+            BinaryPrimitives.WriteUInt32BigEndian(data.AsSpan(x), BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(x)) + 3_600);
+        }
+
+        var packet = new NtpPacket(data);
+        Assert.Equal(1d / 64, packet.Precision);
+        Assert.Equal(packet.TransmitTimestamp, packet.ReferenceTimestamp);
+        Assert.InRange(packet.TimeOffset.TotalSeconds, 3_570, 3_601);
+        Assert.InRange((packet.CorrectedUtcNow - DateTime.UtcNow).TotalSeconds, 3_540, 3_660);
+    }
+
+    [Fact]
     public void SendPacketContainsCurrentTransmitTimestamp()
     {
         var packet = NtpPacket.CreateSendPacket();

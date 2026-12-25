@@ -207,7 +207,6 @@ public partial class NetNode : IStringConvertible<NetNode>, IValidatable, IEquat
     public bool TryFormat(Span<char> destination, out int charsWritten, IConversionOptions? conversionOptions = default)
     {
         var span = destination;
-        charsWritten = 0;
         if (!this.Address.TryFormat(span, out charsWritten))
         {
             return false;

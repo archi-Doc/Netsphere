@@ -175,12 +175,13 @@ public abstract class SendStreamBase
             var result = this.sentTask is { IsCompletedSuccessfully: true } && this.sentTask.Result == NetResult.Success
                 ? NetResult.Success
                 : await this.SendTransmission.ProcessSend(this, DataControl.Complete, ReadOnlyMemory<byte>.Empty, cancellationToken).ConfigureAwait(false);
-            if (result == NetResult.Closed && this.sentTask is { IsCompletedSuccessfully: true } && this.sentTask.Result == NetResult.Success)
-            {// The final ACK may dispose the sender while the completion operation waits for its send lock.
-                result = NetResult.Success;
+            if (result == NetResult.Closed && this.sentTask is { IsCompletedSuccessfully: true })
+            {// The sender has already been released: by the final ACK, also while the completion operation waits for its send lock, or because the receiver gave up. The connection may still be open.
+                result = this.sentTask.Result;
             }
 
-            if (result.IsError())
+            if (result.IsError() &&
+                (result != NetResult.Canceled || this.responseSource is null || cancellationToken.IsCancellationRequested))
             {// Error
                 return new(result);
             }
@@ -199,6 +200,11 @@ public abstract class SendStreamBase
                 return new(result);
             }
 
+            if (result.IsError())
+            {// The peer has discarded the stream, for example because the service has rejected the call. Its response, which may already be here, tells the reason.
+                this.SendTransmission.Dispose();
+            }
+
             NetResponse response;
             var tcs = this.responseSource!;
             using (var receiveTransmission = this.receiveTransmission)
@@ -215,7 +221,7 @@ public abstract class SendStreamBase
                     if (response.IsFailure)
                     {
                         response.Return();
-                        return new(response.Result);
+                        return new(result.IsError() ? result : response.Result);
                     }
                 }
                 catch

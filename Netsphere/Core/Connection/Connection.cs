@@ -1,6 +1,7 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Netsphere.Core;
@@ -19,6 +20,11 @@ namespace Netsphere;
 /// <summary>
 /// Represents an encrypted connection between two nodes. <see cref="ClientConnection"/> is the side that connected, and <see cref="ServerConnection"/> is the side that accepted.
 /// </summary>
+/// <remarks>
+/// Packets are authenticated, but the transport does not detect a datagram that is repeated or sent back to its sender by someone who can read the datagrams and send from the address of the peer, for example a relay.<br/>
+/// A server ignores a copy of a request as long as it remembers the id of the request: while the client may resend it, and afterwards until 4,096 further requests of the connection have ended. Then the request can be executed again while the connection exists. Methods that change state should be idempotent or carry their own nonce.<br/>
+/// On a bidirectional connection, a node can receive its own request as a request of the peer. Do not enable a service for the requests of the peer that the node itself calls on that connection, for example on the opposite side (<see cref="ClientConnection.PrepareBidirectionalConnection"/>).
+/// </remarks>
 public abstract class Connection : IDisposable
 {
     private const int LowerRttLimit = 5_000; // 5ms
@@ -26,8 +32,12 @@ public abstract class Connection : IDisposable
     private const int MaxTaichi = 1 << 20;
     private const int DefaultRtt = 100_000; // 100ms
     private const int ResendMarginMics = 2_000_000; // 2s: a client resends a request until its next cleaning (1s interval), and the packet takes up to UpperRttLimit.
+    private const int MaxAmbiguousAcks = 16; // How often in a row the acknowledgement of a resent gene ends the backoff.
+    private const int MaxEarlyGenes = 32; // Genes that are kept until the first gene of their transmission arrives (a power of two).
+    private const long EarlyGeneRetentionMics = 2_000_000; // 2s: the first gene is sent again within this time, and the others with it.
     private const int MaxLongDisposedRecords = 4_096; // Ended receive transmissions that a server keeps for the whole time in which the client may resend. It keeps more of them only for TransmissionDisposalMics.
-    private const uint TransmissionIdStep = 0x9E3779B1; // Odd: every id is used before one repeats. Large: an id plus ConnectionTerminal.ReceiveTransmissionGap is not another id in use.
+    private const int MinEndedRequestIds = 64; // The first size of the memory of ended requests (a power of two).
+    private const int MaxEndedRequestIds = 4_096; // The ids of ended requests that a server remembers after their records have been released (a power of two).
     internal const int EmbryoSize = 64;
 
     /// <summary>
@@ -186,6 +196,19 @@ public abstract class Connection : IDisposable
         => this.minimumRtt == 0 ? this.smoothedRtt : this.minimumRtt;
 
     /// <summary>
+    /// Gets the time in microseconds after a datagram was sent before which its acknowledgement cannot arrive: three quarters of the shortest round trip.<br/>
+    /// 0 while the estimate is at its lower limit: the samples are limited to <see cref="LowerRttLimit"/>, so the round trip may be a fraction of it, and no acknowledgement is too early.
+    /// </summary>
+    internal int EarliestAckMics
+    {
+        get
+        {
+            var minimumRtt = this.MinimumRtt;
+            return minimumRtt <= LowerRttLimit ? 0 : minimumRtt - (minimumRtt >> 2);
+        }
+    }
+
+    /// <summary>
     /// Gets the most recent round-trip time in microseconds.
     /// </summary>
     public int LatestRtt
@@ -196,6 +219,21 @@ public abstract class Connection : IDisposable
     /// </summary>
     public int RttVar
         => this.rttvar;
+
+    /// <summary>
+    /// Gets the round-trip time that is reported to the peer with the first gene of a transmission, in microseconds (0: not measured yet).<br/>
+    /// The peer takes it as a sample, so the default value must not be reported as a measured one.
+    /// </summary>
+    internal int RttHint
+    {
+        get
+        {
+            using (this.rttLock.EnterScope())
+            {// The first sample sets both values.
+                return this.minimumRtt == 0 ? 0 : this.smoothedRtt;
+            }
+        }
+    }
 
     // this.smoothedRtt + Math.Max(this.rttvar * 4, 1_000) + NetConstants.AckDelayMics; // 10ms
 
@@ -273,7 +311,7 @@ public abstract class Connection : IDisposable
 
     internal long LastEventMics { get; set; } // When any packet, including an Ack, is received, it's updated to the latest time.
 
-    internal bool Authenticated { get; private set; } // Whether an authenticated packet of the peer has been received.
+    internal bool Authenticated { get; private protected set; } // Whether an authenticated packet of the peer has been received. A client connection waits for another one after it was opened again.
 
     /// <summary>
     /// Gets a value indicating whether the peer has not sent a single packet for longer than the transmission timeout, although genes were sent to it.<br/>
@@ -327,8 +365,12 @@ public abstract class Connection : IDisposable
     // public ulong ConnectionId => BitConverter.ToUInt64(this.embryo.AsSpan(0)); // Assigned in the constructor.
 
     /// <summary>
-    /// Gets a value shared only by both sides of this connection. <see cref="SignWithSalt{T}(T, SeedKey)"/> binds signatures to it.
+    /// Gets a value shared only by both sides of this connection. It is the same in both directions of a bidirectional connection.
     /// </summary>
+    /// <remarks>
+    /// To bind a signature to a connection, use <see cref="SignWithSalt{T}(T, SeedKey)"/> and <see cref="ValidateAndVerifyWithSalt{T}(T)"/>: they use this value for the requests of the client, and another one for the requests of the server on a bidirectional connection.<br/>
+    /// A signature that is bound to this value by hand is valid in both directions, so the peer can present it as its own. On the opposite side of a bidirectional connection, it does not match these methods.
+    /// </remarks>
     public ulong EmbryoSalt => BitConverter.ToUInt64(this.embryo.AsSpan(8));
 
     /// <summary>
@@ -337,6 +379,48 @@ public abstract class Connection : IDisposable
     public ulong EmbryoSecret => BitConverter.ToUInt64(this.embryo.AsSpan(16));
 
     // public ulong EmbryoReserved => BitConverter.ToUInt64(this.embryo.AsSpan(24));
+
+    /// <summary>
+    /// Gets the opposite side of a bidirectional connection, or <see langword="null"/> if none is linked.
+    /// </summary>
+    internal Connection? OppositeConnection
+        => this is ClientConnection client ? client.BidirectionalConnection : (this as ServerConnection)?.BidirectionalConnection;
+
+    /// <summary>
+    /// Gets the id of the last request of this direction: the last one that a client side has created, or that a server side has received (0: none).
+    /// </summary>
+    internal uint LastRequestId
+    {
+        get
+        {
+            // The locks: a request that is created or arrives while the connection is being closed is either counted here, or the closed connection does not accept it.
+            if (this.IsServer)
+            {
+                using (this.receiveTransmissions.LockObject.EnterScope())
+                {
+                    return this.newestRequestId;
+                }
+            }
+
+            using (this.sendTransmissions.LockObject.EnterScope())
+            {
+                return this.lastTransmissionId;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets a value indicating whether this connection carries the requests of the node that accepted the connection, which is the opposite direction of a bidirectional connection (<see cref="ClientConnection.PrepareBidirectionalConnection"/>, <see cref="ServerConnection.PrepareBidirectionalConnection"/>).<br/>
+    /// A connection that is created from another one has the other direction. So a connection that was released and is created again from its opposite side has the direction of the first one, which the peer still uses.
+    /// </summary>
+    internal bool IsOppositeSide { get; }
+
+    /// <summary>
+    /// Gets the salt of the tokens that are signed for this connection.<br/>
+    /// Both directions of a bidirectional connection share the embryo. With a single salt, the peer could send a token back, and it would be accepted as the token of the peer.<br/>
+    /// So the opposite side uses a part of the embryo that nothing else uses. <see cref="EmbryoSalt"/> itself stays the same on every side, because the relays derive their nonces from it.
+    /// </summary>
+    internal ulong TokenSalt => this.IsOppositeSide ? BitConverter.ToUInt64(this.embryo.AsSpan(24)) : this.EmbryoSalt;
 
     /// <summary>
     /// Gets the encryption key of this connection. Do not disclose it.
@@ -353,6 +437,14 @@ public abstract class Connection : IDisposable
     private ReceiveTransmission.GoshujinClass receiveTransmissions = new();
     private UnorderedLinkedList<ReceiveTransmission> receiveReceivedList = new();
     private UnorderedLinkedList<ReceiveTransmission> receiveDisposedList = new();
+    private EarlyGene[]? earlyGenes; // Genes that arrived before the first gene of their transmission, which tells how to receive them. The oldest one is replaced.
+    private int earlyGeneIndex; // The next place in earlyGenes.
+    private int earlyGeneCount; // The number of genes in earlyGenes.
+    private uint[]? endedRequestIds; // Server side: the ids of the requests whose records have been released. A copy of such a request is not handled again. The oldest id is replaced.
+    private int endedRequestIndex; // The next place in endedRequestIds.
+    private int endedRequestCount; // The number of ids in endedRequestIds.
+    private uint newestRequestId; // Server side: the last request of the peer that has arrived, or 0.
+    private uint closedRequestId; // The last request that has ended with a closing of the connection, or 0. Client side: the last one that was created before it was closed. Server side: the one that a close frame of the peer has named.
 
     // RTT
     private readonly Lock rttLock = new();
@@ -362,15 +454,31 @@ public abstract class Connection : IDisposable
     private volatile int rttvar; // Rtt variation (mics)
     private int sendCount;
     private int resendCount;
+    private int ambiguousAcks; // The acknowledgements of resent genes that ended the backoff since a gene that was sent once was acknowledged. MaxAmbiguousAcks: only a gene that was sent once ends it.
+    private uint resentTransmissionId; // using (this.sendTransmissions.LockObject.EnterScope()), a burst of a single gene that was acknowledged after it was sent again.
+    private uint respondedTransmissionId; // using (this.sendTransmissions.LockObject.EnterScope()), a request of a single gene that was sent again and whose response arrived before an acknowledgement.
 
     // Ack
     internal long AckMics; // using (AckBuffer.lockObject.EnterScope())
     internal Queue<AckBuffer.ReceiveTransmissionAndAckGene>? AckQueue; // using (AckBuffer.lockObject.EnterScope())
+    internal bool AckRepeat; // using (AckBuffer.lockObject.EnterScope()), the waiting Ack frame reports a gene of a block or a stream, and it is sent once more.
+
+    // Close
+    private long closeFrameNumber; // The place of the last close frame among the frames that PacketTerminal sends.
 
     // Connection lost
     internal int Taichi = 1;
 
     #endregion
+
+    private struct EarlyGene
+    {
+        public uint TransmissionId;
+        public DataControl DataControl;
+        public int DataPosition;
+        public long ReceivedMics;
+        public BytePool.RentedMemory Memory; // Rented while the place is in use.
+    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="Connection"/> class. Applications use <see cref="NetTerminal.Connect(NetNode, ConnectMode, int, EndpointResolution)"/> instead.
@@ -404,9 +512,18 @@ public abstract class Connection : IDisposable
         : this(connection.PacketTerminal, connection.ConnectionTerminal, connection.ConnectionId, connection.DestinationNode, connection.DestinationEndpoint)
     {
         this.Initialize(connection.Agreement, connection.embryo);
+        this.IsOppositeSide = !connection.IsOppositeSide; // The other direction of the same connection: see TokenSalt.
         this.MinimumNumberOfRelays = connection.MinimumNumberOfRelays;
         this.UseIncomingRelay = connection.UseIncomingRelay;
         this.Authenticated = true;
+
+        using (connection.rttLock.EnterScope())
+        {// Both sides use the same path, so this side starts with the round-trip time that the existing side has measured.
+            this.minimumRtt = connection.minimumRtt;
+            this.smoothedRtt = connection.smoothedRtt;
+            this.latestRtt = connection.latestRtt;
+            this.rttvar = connection.rttvar;
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -430,7 +547,11 @@ public abstract class Connection : IDisposable
         }
 
         this.CurrentState = state;
-        this.UpdateLastEventMics();
+        if (state != State.Disposed)
+        {// The release of one side does not keep the opposite side any longer.
+            this.UpdateLastEventMics();
+        }
+
         if (state == State.Open && this is not ClientConnection { IsReverse: false })
         {// Reopened by a packet of the peer, or as the opposite side of its connection: the silence before does not count.
             // Connect() keeps the mark, because it does not know whether the peer is there. Otherwise a client that gives up early and connects again would never leave a lost connection.
@@ -441,20 +562,24 @@ public abstract class Connection : IDisposable
     }
 
     /// <summary>
-    /// Signs a token so that it is valid on this connection only, which prevents another node from replaying it.
+    /// Signs a token so that it is valid only on this connection and in its direction: another node cannot replay it, and on a bidirectional connection the peer cannot present it as its own.
     /// </summary>
     /// <typeparam name="T">The type of the token, such as <see cref="AuthenticationToken"/> or <see cref="CertificateToken{T}"/>.</typeparam>
     /// <param name="value">The token to sign. Its salt and signature are set.</param>
     /// <param name="seedKey">The key that signs the token. It must be a signature key.</param>
+    /// <remarks>
+    /// Sign the token with the connection that sends it. The receiver verifies it with <see cref="ValidateAndVerifyWithSalt{T}(T)"/> of the connection that received it.<br/>
+    /// On a bidirectional connection, the requests of the client and the requests of the server are two directions, and a token for one of them is not valid in the other. The server signs its token with the connection returned by <see cref="ServerConnection.PrepareBidirectionalConnection"/>.<br/>
+    /// The token is bound to the direction, not to the sender: both ends of the direction accept it, also the one that signed it.
+    /// </remarks>
     public void SignWithSalt<T>(T value, SeedKey seedKey)
         where T : ITinyhandSerializable<T>, ISignAndVerify
     {
-        value.Salt = this.EmbryoSalt;
-        seedKey.Sign(value);
+        NetHelper.Sign(seedKey, value, this);
     }
 
     /// <summary>
-    /// Verifies the content and signature of a token, and that it was signed for this connection by <see cref="SignWithSalt{T}(T, SeedKey)"/>.
+    /// Verifies the content and signature of a token, and that it was signed for this connection and its direction by <see cref="SignWithSalt{T}(T, SeedKey)"/>.
     /// </summary>
     /// <typeparam name="T">The type of the token.</typeparam>
     /// <param name="value">The token to verify.</param>
@@ -478,8 +603,56 @@ public abstract class Connection : IDisposable
         return (int)Math.Min((long)timeout * taichi, Math.Max(timeout, NetConstants.MaxRetransmissionBackoffMics));
     }
 
-    // Call this only for a gene that was sent once. The acknowledgement of a resent gene may belong to the earlier datagram,
-    // so it does not show that the retransmission timeout is long enough for the current round-trip time (Karn's algorithm).
+    /// <summary>
+    /// Ends the backoff when a gene has been acknowledged.<br/>
+    /// A gene that was sent once shows that the timeout is long enough for the round trip.<br/>
+    /// The acknowledgement of a resent gene may belong to an earlier datagram (Karn's algorithm), so it ends the backoff only if it arrives when the last datagram can be acknowledged,
+    /// and only <see cref="MaxAmbiguousAcks"/> times in a row. Otherwise heavy loss, where few genes arrive at the first attempt, would keep the longest interval.
+    /// </summary>
+    /// <param name="sendCount">The number of datagrams that were sent for the gene.</param>
+    /// <param name="sentMics">When the last datagram was sent.</param>
+    /// <param name="timed">Whether the arrival tells the round-trip time: <see langword="false"/> for a response, which includes the time of the handler.</param>
+    internal void ProcessAcknowledged(int sendCount, long sentMics, bool timed)
+    {
+        if (sendCount <= 1)
+        {
+            if (sendCount == 1)
+            {
+                this.ambiguousAcks = 0;
+                this.ResetTaichi();
+            }
+
+            return;
+        }
+
+        var elapsedMics = Mics.FastSystem - sentMics;
+        if (elapsedMics < this.EarliestAckMics)
+        {// Too early for the last datagram: an earlier one was acknowledged, which was sent again although it had arrived.
+            if (timed)
+            {
+                this.ambiguousAcks = MaxAmbiguousAcks;
+            }
+        }
+        else if (timed && elapsedMics >= this.RetransmissionTimeout)
+        {// Whichever datagram was acknowledged, its round trip took longer than the timeout.
+            this.ambiguousAcks = MaxAmbiguousAcks;
+        }
+        else if (this.ambiguousAcks < MaxAmbiguousAcks)
+        {
+            this.ambiguousAcks++;
+            this.ResetTaichi();
+        }
+    }
+
+    /// <summary>
+    /// Reports that a gene was sent again although the first datagram had arrived: the timeout is shorter than the round-trip time.
+    /// </summary>
+    internal void ProcessSpuriousRetransmission()
+    {
+        this.ambiguousAcks = MaxAmbiguousAcks;
+    }
+
+    // The backoff ends when the path is known to work: see ProcessAcknowledged().
     internal void ResetTaichi()
     {
         if (Volatile.Read(ref this.Taichi) != 1)
@@ -616,10 +789,18 @@ public abstract class Connection : IDisposable
     }
 
     internal async ValueTask<SendTransmissionAndTimeout> TryCreateSendTransmission(TimeSpan timeout, CancellationToken cancellationToken)
-    {// Waits in order of arrival while all transmissions are in use. The transmission is null on timeout, cancellation, or closure.
-        if (!this.IsActive || timeout < TimeSpan.Zero || cancellationToken.IsCancellationRequested)
+    {// Waits in order of arrival while all transmissions are in use. Without a transmission, the result tells the reason: timeout, cancellation, or closure.
+        if (cancellationToken.IsCancellationRequested)
         {
-            return default;
+            return new(NetResult.Canceled);
+        }
+        else if (!this.IsActive)
+        {
+            return new(NetResult.Closed);
+        }
+        else if (timeout < TimeSpan.Zero)
+        {
+            return new(NetResult.NoTransmission);
         }
 
         TaskCompletionSource<SendTransmission?> waiter;
@@ -627,7 +808,7 @@ public abstract class Connection : IDisposable
         {
             if (this.IsClosedOrDisposed)
             {
-                return default;
+                return new(NetResult.Closed);
             }
 
             if (this.TryCreateSendTransmissionInternal() is { } sendTransmission)
@@ -648,6 +829,7 @@ public abstract class Connection : IDisposable
                 await ((Task)waiter.Task).WaitAsync(interval, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
 
+            var result = NetResult.Closed; // A closing has ended the wait. The connection may be open again.
             using (this.sendTransmissions.LockObject.EnterScope())
             {
                 this.AssignSendTransmissions(); // The agreement may have been updated to permit more transmissions.
@@ -659,18 +841,22 @@ public abstract class Connection : IDisposable
                     }
 
                     waiter.SetResult(default); // Abandon the place in the queue.
+                    if (this.IsActive)
+                    {// All transmissions stayed in use.
+                        result = NetResult.NoTransmission;
+                    }
                 }
             }
 
             if (waiter.Task.Result is not { } assigned)
             {
-                return default;
+                return new(cancellationToken.IsCancellationRequested ? NetResult.Canceled : result);
             }
 
             if (cancellationToken.IsCancellationRequested)
             {
                 assigned.Dispose();
-                return default;
+                return new(NetResult.Canceled);
             }
 
             var remaining = timeout - Stopwatch.GetElapsedTime(started);
@@ -693,6 +879,19 @@ public abstract class Connection : IDisposable
             using (this.receiveTransmissions.LockObject.EnterScope())
             {
                 this.CleanReceiveTransmission();
+            }
+        }
+
+        if (this.earlyGenes is not null)
+        {
+            using (this.receiveTransmissions.LockObject.EnterScope())
+            {
+                this.ReleaseEarlyGenes(Mics.FastSystem - EarlyGeneRetentionMics);
+                if (this.earlyGeneCount == 0)
+                {// No gene waits. Most connections never need the array again, and it is created anew when a gene arrives early.
+                    this.earlyGenes = default;
+                    this.earlyGeneIndex = 0;
+                }
             }
         }
     }
@@ -740,9 +939,14 @@ public abstract class Connection : IDisposable
             node.List?.Remove(node);
             transmission.ReceivedOrDisposedNode = null;
             transmission.Goshujin = null;
+            if (this.IsServer)
+            {// The client does not resend anymore, but a copy of a datagram can still arrive. Without the record, it would start the request again.
+                this.RememberEndedRequest(transmission.TransmissionId);
+            }
         }
 
         // Release receive transmissions that have elapsed a certain time since the last data reception.
+        // A server does not remember their ids: the requests are incomplete, and a slow client may still send them.
         while (this.receiveReceivedList.Count > maxRemaining && this.receiveReceivedList.First is { } node)
         {
             var transmission = node.Value;
@@ -758,11 +962,48 @@ public abstract class Connection : IDisposable
                 continue;
             }
 
-            this.receiveReceivedList.Remove(node);
-            transmission.DisposeTransmission(NetResult.Timeout);
-            transmission.ReceivedOrDisposedNode = null;
-            transmission.Goshujin = null;
+            this.ReleaseIdleReceiver(node);
         }
+    }
+
+    private void ReleaseIdleReceiver(UnorderedLinkedList<ReceiveTransmission>.Node node)
+    {// using (this.receiveTransmissions.LockObject.EnterScope())
+        var transmission = node.Value;
+        this.receiveReceivedList.Remove(node);
+        transmission.DisposeTransmission(NetResult.Timeout);
+        transmission.ReceivedOrDisposedNode = null;
+        transmission.Goshujin = null;
+    }
+
+    private bool ReleaseAbandonedRequest()
+    {// using (this.receiveTransmissions.LockObject.EnterScope())
+        // Only called when the number of transmissions has reached the maximum, and the client has certainly abandoned some of the requests. It does not tell which ones.
+        // A block is sent without pauses, and a gene that is not acknowledged is sent again after this interval at the latest (GetTaichiTimeout). A stream can pause for longer.
+        var intervalMics = Math.Max(this.RetransmissionTimeout, NetConstants.MaxRetransmissionBackoffMics);
+        var limitMics = Mics.FastSystem - (2L * intervalMics);
+        var blocks = 0;
+        for (var node = this.receiveReceivedList.First; node is not null; node = node.Next)
+        {// From the one that has been idle the longest.
+            if (node.Value.Mode is NetTransmissionMode.Burst or NetTransmissionMode.Block)
+            {
+                if (node.Value.ReceivedOrDisposedMics < limitMics)
+                {
+                    this.ReleaseIdleReceiver(node);
+                    return true;
+                }
+
+                blocks++;
+            }
+        }
+
+        if (blocks >= this.Agreement.MaxTransmissions)
+        {// One of the blocks is abandoned, and makes room soon. A stream that pauses is not released instead.
+            return false;
+        }
+
+        var count = this.receiveReceivedList.Count;
+        this.CleanReceiveTransmission(NetConstants.TransmissionTimeoutMics, count - 1);
+        return this.receiveReceivedList.Count < count;
     }
 
     internal ReceiveTransmission? TryCreateReceiveTransmission(uint transmissionId, TaskCompletionSource<NetResponse>? receivedTcs, IResponseChannelInternal? netUnion = default, SendTransmission? requestStream = default)
@@ -970,14 +1211,28 @@ public abstract class Connection : IDisposable
         this.PacketTerminal.SendPacket(new NetAddress(this.DestinationEndpoint), rentArray, default, this.MinimumNumberOfRelays, endpointResolution, this.UseIncomingRelay);
     }
 
-    internal void SendCloseFrame()
-    {
+    internal void SendCloseFrame(ClosedRequests closed)
+    {// CloseFrameCode
         // this.SendPriorityFrame([]); // Close 1 (Obsolete)
 
-        Span<byte> frame = stackalloc byte[2]; // Close 2
+        Span<byte> frame = stackalloc byte[CloseFrame.Length]; // Close 2
         var span = frame;
         BitConverter.TryWriteBytes(span, (ushort)FrameType.Close);
         span = span.Slice(sizeof(ushort));
+        BitConverter.TryWriteBytes(span, closed.Created);
+        span = span.Slice(sizeof(uint));
+        BitConverter.TryWriteBytes(span, closed.Received);
+        this.SendPriorityFrame(frame);
+        Volatile.Write(ref this.closeFrameNumber, this.PacketTerminal.LastFrameNumber);
+    }
+
+    internal void SendKnockFrame(uint transmissionId)
+    {// KnockFrameCode
+        Span<byte> frame = stackalloc byte[KnockFrame.Length];
+        var span = frame;
+        BitConverter.TryWriteBytes(span, (ushort)FrameType.Knock);
+        span = span.Slice(sizeof(ushort));
+        BitConverter.TryWriteBytes(span, transmissionId);
         this.SendPriorityFrame(frame);
     }
 
@@ -1001,6 +1256,11 @@ public abstract class Connection : IDisposable
         {// Timeout
             this.ConnectionTerminal.CloseInternal(this, true);
             return ProcessSendResult.Complete;
+        }
+
+        if (!this.PacketTerminal.IsFrameSent(Volatile.Read(ref this.closeFrameNumber)))
+        {// The connection was opened again while its close frame waits behind other frames. A gene that is sent before it would end with the closing.
+            return ProcessSendResult.Congested;
         }
 
         var congestionControl = this.GetCongestionControl();
@@ -1059,11 +1319,11 @@ public abstract class Connection : IDisposable
             }
 
             this.MarkAnswered();
-            Connection? opposite = this is ClientConnection client ? client.BidirectionalConnection : (this as ServerConnection)?.BidirectionalConnection;
-            opposite?.MarkAnswered(); // The peer keeps and releases both sides of a bidirectional connection together.
+            this.OppositeConnection?.MarkAnswered(); // The peer keeps and releases both sides of a bidirectional connection together.
             if (!this.Authenticated)
             {
                 this.Authenticated = true;
+                (this as ServerConnection)?.ConfirmSourceNode(); // The node of the connect packet is recorded only now, when its sender has proven the key.
             }
 
             if (written < 2)
@@ -1077,12 +1337,17 @@ public abstract class Connection : IDisposable
                 this.CurrentState == State.Closed &&
                 this is ServerConnection serverConnection)
             {// The packet is authenticated, so the closed server connection can be reopened.
+                if (!this.BelongsToOpenRequest(frameType, rentMemory.Span))
+                {// The network has delivered the frame after the close frame, or it acknowledges a response, which has ended with the connection.
+                    return;
+                }
+
                 this.ConnectionTerminal.ReopenServerConnection(serverConnection);
             }
 
             if (frameType == FrameType.Close)
             {// Close 2
-                this.ConnectionTerminal.CloseInternal(this, false);
+                this.ProcessReceive_Close(rentMemory.Span);
             }
             else if (frameType == FrameType.Ack)
             {// Ack
@@ -1107,6 +1372,101 @@ public abstract class Connection : IDisposable
         }
     }
 
+    private void ProcessReceive_Close(ReadOnlySpan<byte> span)
+    {// CloseFrameCode
+        ClosedRequests closed = default; // The versions up to 0.65.0 do not name the requests.
+        if (span.Length >= CloseFrame.Length - sizeof(ushort))
+        {// The requests that the peer has created are those that this node receives.
+            closed = new(Created: BitConverter.ToUInt32(span.Slice(sizeof(uint))), Received: BitConverter.ToUInt32(span));
+        }
+
+        if (this.IsServer != this.IsOppositeSide)
+        {// This node has accepted the connection. The other one can open it again for a while after each closing, so both sides are kept from now on, also if they were closed before.
+            this.UpdateLastEventMics();
+        }
+
+        this.ConnectionTerminal.CloseInternal(this, false, closedByPeer: closed);
+    }
+
+    /// <summary>
+    /// Determines whether the connection has been opened again since a closing of the peer that is reported late. The requests that the closing has ended then end here, and the connection stays open.
+    /// </summary>
+    /// <param name="closed">The requests that the closing of the peer has ended.</param>
+    /// <returns><see langword="true"/> if the closing does not concern the connection anymore.</returns>
+    internal bool IsOpenedAgainSince(ClosedRequests closed)
+    {// lock (this.clientConnections.SyncObject) or lock (this.serverConnections.SyncObject): both sides are linked under one of them.
+        var opposite = this.OppositeConnection;
+        var clientSide = this as ClientConnection ?? opposite as ClientConnection;
+        var serverSide = this as ServerConnection ?? opposite as ServerConnection;
+        if ((serverSide is null || !serverSide.IsClosedByPeerBeforeRequest(closed.Received)) &&
+            (clientSide is null || !clientSide.IsOpenedAgainAfter(closed.Created)))
+        {
+            return false;
+        }
+
+        serverSide?.CloseEarlierTransmissions(closed.Received);
+        clientSide?.CloseEarlierTransmissions(closed.Created);
+        return true;
+    }
+
+    /// <summary>
+    /// Server side: determines whether a request has arrived that the peer has created after it had closed the connection.
+    /// </summary>
+    /// <param name="lastRequestId">The last request that has ended with the closing, or 0 if the peer had no client side.</param>
+    /// <returns><see langword="true"/> if the peer has opened the connection again.</returns>
+    private bool IsClosedByPeerBeforeRequest(uint lastRequestId)
+    {
+        using (this.receiveTransmissions.LockObject.EnterScope())
+        {
+            if (lastRequestId == 0)
+            {// The peer has created its client side after the closing, and with it every request.
+                return this.newestRequestId != 0;
+            }
+
+            if (!TransmissionSequence.IsUpTo(lastRequestId, this.closedRequestId))
+            {
+                Volatile.Write(ref this.closedRequestId, lastRequestId);
+            }
+
+            return TransmissionSequence.IsAfter(this.newestRequestId, lastRequestId);
+        }
+    }
+
+    /// <summary>
+    /// Determines whether a frame that arrives at a closed server connection belongs to a request that the closing has not ended.
+    /// </summary>
+    /// <param name="frameType">The type of the frame.</param>
+    /// <param name="span">The content of the frame.</param>
+    /// <returns><see langword="true"/> if the frame opens the connection again.</returns>
+    private bool BelongsToOpenRequest(FrameType frameType, ReadOnlySpan<byte> span)
+    {
+        // FirstGeneFrameCode, FollowingGeneFrameCode, KnockFrameCode
+        var position = frameType == FrameType.FirstGene ? sizeof(ushort) : 0; // TransmissionMode
+        if (frameType is not (FrameType.FirstGene or FrameType.FollowingGene or FrameType.Knock) ||
+            span.Length < position + sizeof(uint))
+        {
+            return false;
+        }
+
+        return !this.HasClosedSince(BitConverter.ToUInt32(span.Slice(position)));
+    }
+
+    /// <summary>
+    /// Determines whether a request has ended with a closing of the connection.
+    /// </summary>
+    /// <param name="transmissionId">The id of the request.</param>
+    /// <returns><see langword="true"/> if the connection was closed after the request had been created.</returns>
+    private protected bool HasClosedSince(uint transmissionId)
+        => TransmissionSequence.IsUpTo(transmissionId, Volatile.Read(ref this.closedRequestId));
+
+    private void UpdateNewestRequest(uint transmissionId)
+    {// using (this.receiveTransmissions.LockObject.EnterScope())
+        if (!TransmissionSequence.IsUpTo(transmissionId, this.newestRequestId))
+        {
+            Volatile.Write(ref this.newestRequestId, transmissionId);
+        }
+    }
+
     internal void ProcessReceive_Ack(BytePool.RentedMemory toBeShared)
     {// uint TransmissionId, ushort NumberOfPairs, { int StartGene, int EndGene } x pairs
         var span = toBeShared.Span;
@@ -1125,10 +1485,24 @@ public abstract class Connection : IDisposable
                     {
                         this.UpdateAckedNode(transmission);
                         this.UpdateLastEventMics();
-                        transmission.ProcessReceive_AckBurst();
+                        if (transmission.ProcessReceive_AckBurst() && maxReceivePosition != AckFrame.RepeatedBurst)
+                        {
+                            this.resentTransmissionId = transmissionId;
+                        }
                     }
-                    else
-                    {// SendTransmission has already been disposed due to reasons such as having already received response data.
+                    else if (transmissionId != 0 && maxReceivePosition != AckFrame.RepeatedBurst)
+                    {// SendTransmission has already been disposed due to reasons such as having already received response data. No transmission has the id 0, which stands for none in the two fields.
+                        // A repeated acknowledgement does not tell that the peer has received another datagram.
+                        if (transmissionId == this.resentTransmissionId)
+                        {// The second acknowledgement of a single gene: the peer received it twice and both acknowledgements arrived, so it was sent again before the first one could arrive.
+                            this.resentTransmissionId = 0;
+                            this.ProcessSpuriousRetransmission();
+                        }
+                        else if (transmissionId == this.respondedTransmissionId)
+                        {// The acknowledgement that every request gets; here it comes after the response has released the request. Another one shows that the peer received the gene twice.
+                            this.respondedTransmissionId = 0;
+                            this.resentTransmissionId = transmissionId;
+                        }
                     }
                 }
                 else
@@ -1213,6 +1587,7 @@ public abstract class Connection : IDisposable
         ulong dataId = 0;
         var startStream = false;
         var responseStarted = false;
+        var requestRepeated = false;
         using (this.receiveTransmissions.LockObject.EnterScope())
         {
             if (this.IsClosedOrDisposed)
@@ -1222,7 +1597,8 @@ public abstract class Connection : IDisposable
 
             if (this.IsClient)
             {// Client side
-                if (!this.receiveTransmissions.TransmissionIdChain.TryGetValue(transmissionId, out transmission))
+                if (!this.receiveTransmissions.TransmissionIdChain.TryGetValue(transmissionId, out transmission) &&
+                    !this.TryCreateEndedReceiver(transmissionId, out transmission))
                 {// On the client side, it's necessary to create ReceiveTransmission in advance.
                     return;
                 }
@@ -1264,17 +1640,26 @@ public abstract class Connection : IDisposable
                 if (this.receiveTransmissions.TransmissionIdChain.TryGetValue(transmissionId, out transmission))
                 {// The same TransmissionId already exists.
                     this.RefreshReceiveTransmission(transmission); // The client resends the request. It would be handled again without the record.
+                    requestRepeated = transmission.Mode == NetTransmissionMode.Disposed;
                     goto ProcessGene;
+                }
+
+                if (this.IsEndedRequest(transmissionId))
+                {// A copy of a request that has ended. The client had stopped resending it when its record was released, so it is neither handled again nor acknowledged.
+                    return;
                 }
 
                 this.CleanReceiveTransmission();
 
                 // New transmission
-                if (this.receiveReceivedList.Count >= this.Agreement.MaxTransmissions)
-                {// The client also limits its transmissions, so it has abandoned some of these. Release the ones that have been idle the longest.
-                    this.CleanReceiveTransmission(NetConstants.TransmissionTimeoutMics, (int)this.Agreement.MaxTransmissions - 1);
-                    if (this.receiveReceivedList.Count >= this.Agreement.MaxTransmissions)
-                    {// Maximum number reached.
+                var count = this.receiveReceivedList.Count;
+                if (count - this.Agreement.MaxTransmissions >= this.Agreement.MaxTransmissions)
+                {// Maximum number reached: twice the limit. It is not written as a sum, because the limit may be the largest value.
+                    // The client also limits its transmissions. The others are streams that it has sent completely, but that their readers have not consumed yet, and requests that it has abandoned.
+                    // They must not keep new requests out: the genes of a request that is not accepted fill the send window of the client, and then its other requests stop, too.
+                    if (count - this.CountReceiversHeldByReader() < this.Agreement.MaxTransmissions ||
+                        !this.ReleaseAbandonedRequest())
+                    {
                         return;
                     }
                 }
@@ -1307,6 +1692,7 @@ public abstract class Connection : IDisposable
                 transmission.Goshujin = this.receiveTransmissions;
                 transmission.ReceivedOrDisposedMics = Mics.FastSystem; // Received mics
                 transmission.ReceivedOrDisposedNode = this.receiveReceivedList.AddLast(transmission);
+                this.UpdateNewestRequest(transmissionId);
             }
         }
 
@@ -1317,9 +1703,20 @@ ProcessGene:
         {// The request has arrived. Tell it before the response is processed, because a complete response lets the caller release the request.
             using (this.sendTransmissions.LockObject.EnterScope())
             {
-                if (this.sendTransmissions.TransmissionIdChain.TryGetValue(transmissionId - this.ConnectionTerminal.ReceiveTransmissionGap, out var request))
+                if (this.sendTransmissions.TransmissionIdChain.TryGetValue(transmissionId - this.ConnectionTerminal.ReceiveTransmissionGap, out var request) &&
+                    request.ProcessReceive_Response())
                 {
-                    request.ProcessReceive_Response();
+                    this.respondedTransmissionId = request.TransmissionId;
+                }
+            }
+        }
+        else if (requestRepeated)
+        {// The client sent a request again that has been received: neither the acknowledgement nor the response had arrived then. The acknowledgement is sent again below.
+            using (this.sendTransmissions.LockObject.EnterScope())
+            {
+                if (this.sendTransmissions.TransmissionIdChain.TryGetValue(transmissionId, out var response))
+                {
+                    response.ProcessReceive_RepeatedRequest();
                 }
             }
         }
@@ -1333,10 +1730,15 @@ ProcessGene:
             {
                 serverConnection.GetContext().InvokeStream(transmission, dataId, maxStreamLength);
             }
-            else if (this is ClientConnection clientConnection)
+            else if (this is ClientConnection)
             {
                 transmission.StartStream(dataId, maxStreamLength);
             }
+        }
+
+        if (Volatile.Read(ref this.earlyGeneCount) > 0)
+        {// The network delivered following genes before this one.
+            this.ProcessEarlyGenes(transmission);
         }
     }
 
@@ -1363,16 +1765,175 @@ ProcessGene:
         ReceiveTransmission? transmission;
         using (this.receiveTransmissions.LockObject.EnterScope())
         {
-            if (!this.receiveTransmissions.TransmissionIdChain.TryGetValue(transmissionId, out transmission))
+            if (!this.receiveTransmissions.TransmissionIdChain.TryGetValue(transmissionId, out transmission) &&
+                !this.TryCreateEndedReceiver(transmissionId, out transmission))
             {// No transmission
+                if (this.IsServer && !this.IsClosedOrDisposed && !this.IsEndedRequest(transmissionId))
+                {// The first gene, which creates the transmission, may have been overtaken by this one. A gene of a request that has ended is a copy, and its first gene would be ignored as well.
+                    this.UpdateNewestRequest(transmissionId);
+                    this.StoreEarlyGene(transmissionId, dataControl, dataPosition, toBeShared.Slice(FollowingGeneFrame.LengthExcludingFrameType));
+                }
+
                 return;
             }
 
             this.RefreshReceiveTransmission(transmission);
+            if (transmission.Mode == NetTransmissionMode.Initial)
+            {// The first gene of the response has not arrived, and the mode and the size are unknown without it.
+                if (!this.IsClosedOrDisposed)
+                {
+                    this.StoreEarlyGene(transmissionId, dataControl, dataPosition, toBeShared.Slice(FollowingGeneFrame.LengthExcludingFrameType));
+                }
+
+                return;
+            }
         }
 
         this.UpdateLastEventMics();
         transmission.ProcessReceive_Gene(dataControl, dataPosition, toBeShared.Slice(FollowingGeneFrame.LengthExcludingFrameType));
+    }
+
+    private bool TryCreateEndedReceiver(uint transmissionId, [NotNullWhen(true)] out ReceiveTransmission? transmission)
+    {// using (this.receiveTransmissions.LockObject.EnterScope())
+        // Client side: a response to a request that has ended, for example with a timeout. The server has needed so long for it that the record of the request has been released.
+        // The genes of a response that nobody answers fill the send window of the server until it gives up, and its other responses wait meanwhile. So the record is created again, and tells the server to stop.
+        if (!this.IsClient || this.IsClosedOrDisposed ||
+            !TransmissionSequence.IsUpTo(transmissionId - this.ConnectionTerminal.ReceiveTransmissionGap, Volatile.Read(ref this.lastTransmissionId)))
+        {
+            transmission = default;
+            return false;
+        }
+
+        transmission = new(this, transmissionId, default, default);
+        transmission.DisposeTransmission();
+        transmission.ReceivedOrDisposedMics = Mics.FastSystem;
+        transmission.ReceivedOrDisposedNode = this.receiveDisposedList.AddLast(transmission);
+        transmission.Goshujin = this.receiveTransmissions;
+        return true;
+    }
+
+    private void StoreEarlyGene(uint transmissionId, DataControl dataControl, int dataPosition, BytePool.RentedMemory toBeShared)
+    {// using (this.receiveTransmissions.LockObject.EnterScope())
+        // Without the gene, a first gene that is delivered late costs a retransmission of every gene that arrived before it, although nothing was lost.
+        var genes = this.earlyGenes ??= new EarlyGene[MaxEarlyGenes];
+        ref var gene = ref genes[this.earlyGeneIndex];
+        this.earlyGeneIndex = (this.earlyGeneIndex + 1) & (MaxEarlyGenes - 1);
+        if (gene.Memory.IsRented)
+        {// The oldest gene is replaced: its first gene is the least likely to arrive.
+            gene.Memory.Return();
+        }
+        else
+        {
+            this.earlyGeneCount++;
+        }
+
+        gene.TransmissionId = transmissionId;
+        gene.DataControl = dataControl;
+        gene.DataPosition = dataPosition;
+        gene.ReceivedMics = Mics.FastSystem;
+        gene.Memory = toBeShared.IncrementAndShare();
+    }
+
+    private void ProcessEarlyGenes(ReceiveTransmission transmission)
+    {
+        while (true)
+        {
+            DataControl dataControl = default;
+            var dataPosition = 0;
+            BytePool.RentedMemory memory = default;
+            using (this.receiveTransmissions.LockObject.EnterScope())
+            {
+                if (this.earlyGeneCount > 0 && this.earlyGenes is { } genes)
+                {
+                    for (var i = 0; i < genes.Length; i++)
+                    {
+                        ref var gene = ref genes[i];
+                        if (gene.Memory.IsRented && gene.TransmissionId == transmission.TransmissionId)
+                        {
+                            dataControl = gene.DataControl;
+                            dataPosition = gene.DataPosition;
+                            memory = gene.Memory;
+                            gene.Memory = default;
+                            this.earlyGeneCount--;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!memory.IsRented)
+            {
+                return;
+            }
+
+            // The transmission checks the gene like one that arrives now.
+            try
+            {
+                transmission.ProcessReceive_Gene(dataControl, dataPosition, memory);
+            }
+            finally
+            {// The gene may complete the transmission, which runs the handler or the callback of the application, and that may throw. The place was emptied under the lock, so this is the only reference.
+                memory.Return();
+            }
+        }
+    }
+
+    private void ReleaseEarlyGenes(long limitMics)
+    {// using (this.receiveTransmissions.LockObject.EnterScope())
+        if (this.earlyGeneCount > 0 && this.earlyGenes is { } genes)
+        {
+            for (var i = 0; i < genes.Length; i++)
+            {
+                ref var gene = ref genes[i];
+                if (gene.Memory.IsRented && gene.ReceivedMics < limitMics)
+                {
+                    gene.Memory.Return();
+                    gene.Memory = default;
+                    this.earlyGeneCount--;
+                }
+            }
+        }
+    }
+
+    private void RememberEndedRequest(uint transmissionId)
+    {// using (this.receiveTransmissions.LockObject.EnterScope())
+        // The packets are authenticated, but nothing in a packet tells a copy from the original. The memory is bounded, so it is not a protection against replay.
+        var ids = this.endedRequestIds ??= new uint[MinEndedRequestIds];
+        if (this.endedRequestCount == ids.Length && ids.Length < MaxEndedRequestIds)
+        {// Full for the first time at this size: the oldest id is at the start, so the ring continues behind the copied ids.
+            this.endedRequestIndex = ids.Length;
+            Array.Resize(ref ids, ids.Length << 1);
+            this.endedRequestIds = ids;
+        }
+
+        ids[this.endedRequestIndex] = transmissionId;
+        this.endedRequestIndex = (this.endedRequestIndex + 1) & (ids.Length - 1);
+        if (this.endedRequestCount < ids.Length)
+        {
+            this.endedRequestCount++;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IsEndedRequest(uint transmissionId)
+    {// using (this.receiveTransmissions.LockObject.EnterScope())
+        // Called for the first gene of every new request of a server connection, and for a following gene without a transmission: a vectorized search of up to 16 KB, and nothing as long as no record has been released.
+        return this.endedRequestCount > 0 && this.endedRequestIds.AsSpan(0, this.endedRequestCount).Contains(transmissionId);
+    }
+
+    private int CountReceiversHeldByReader()
+    {// using (this.receiveTransmissions.LockObject.EnterScope())
+        // Only called when the number of transmissions has reached the limit.
+        var held = 0;
+        for (var node = this.receiveReceivedList.First; node is not null; node = node.Next)
+        {
+            if (node.Value.IsHeldByReader)
+            {
+                held++;
+            }
+        }
+
+        return held;
     }
 
     internal void ProcessReceive_Knock(BytePool.RentedMemory toBeShared)
@@ -1389,6 +1950,11 @@ ProcessGene:
         {
             if (!this.receiveTransmissions.TransmissionIdChain.TryGetValue(transmissionId, out transmission))
             {
+                if (this.IsServer && !TransmissionSequence.IsUpTo(transmissionId, this.newestRequestId))
+                {// The client has opened the connection again, and has not sent a request yet (ClientConnection.SendOpeningKnock).
+                    this.UpdateLastEventMics();
+                }
+
                 return;
             }
 
@@ -1442,8 +2008,6 @@ ProcessGene:
             if (this.sendTransmissions.TransmissionIdChain.TryGetValue(transmissionId, out var transmission))
             {
                 var maxReceivePosition = BitConverter.ToInt32(span);
-                span = span.Slice(sizeof(int));
-
                 if (transmission.ProcessReceive_KnockResponse(maxReceivePosition))
                 {// The receiver is alive but its reader has not freed the window yet; this is not an idle or lost transmission.
                     this.UpdateAckedNode(transmission);
@@ -1489,7 +2053,6 @@ ProcessGene:
 
         var nonce8 = RandomVault.Default.NextUInt64();
         BitConverter.TryWriteBytes(span, nonce8); // Nonce8
-        span = span.Slice(sizeof(ulong));
 
         this.Encrypt(salt4, nonce8, frame, arrayOwner.AsSpan(PacketHeader.Length + ProtectedPacket.Length), out var written);
         rentArray = arrayOwner.AsMemory(0, PacketHeader.Length + ProtectedPacket.Length + written);
@@ -1659,13 +2222,34 @@ ProcessGene:
             this.receiveTransmissions.ClearChains();
             this.receiveReceivedList.Clear();
             this.receiveDisposedList.Clear();
+            this.ReleaseEarlyGenes(long.MaxValue);
         }
     }
 
-    internal void CloseSendTransmission()
-    {
+    internal void CloseSendTransmission(uint lastRequestId = 0)
+    {// lastRequestId: only the requests up to this one, or the responses to them, end. 0: all.
         using (this.sendTransmissions.LockObject.EnterScope())
         {
+            if (lastRequestId != 0)
+            {
+                foreach (var x in this.sendTransmissions.ToArray())
+                {
+                    if (TransmissionSequence.IsUpTo(x.TransmissionId, lastRequestId))
+                    {
+                        x.DisposeTransmission();
+                        x.Goshujin = null; // Removes the transmission from every chain.
+                    }
+                }
+
+                this.AssignSendTransmissions();
+                return;
+            }
+
+            if (this.IsClient)
+            {
+                Volatile.Write(ref this.closedRequestId, this.lastTransmissionId);
+            }
+
             foreach (var x in this.sendTransmissions)
             {
                 if (x.IsDisposed)
@@ -1686,22 +2270,65 @@ ProcessGene:
 
     /// <summary>
     /// Completes every pending receive wait (responses, callbacks, and stream reads) with <see cref="NetResult.Closed"/>.
-    /// The transmissions stay registered until they are cleaned so that resent genes are still acknowledged.
+    /// The transmissions stay registered until they are cleaned so that resent genes are still acknowledged.<br/>
+    /// A client keeps a stream whose received data has not been read yet: the reader gets that data first,
+    /// and <see cref="NetResult.Closed"/> only if the stream is incomplete. The peer may have sent the whole response before the connection was closed.
     /// </summary>
-    internal void CloseReceiveTransmission()
+    /// <param name="lastRequestId">Only the requests up to this one, or the responses to them, end. 0: all.</param>
+    internal void CloseReceiveTransmission(uint lastRequestId = 0)
     {
         using (this.receiveTransmissions.LockObject.EnterScope())
         {
             var currentMics = Mics.FastSystem;
-            while (this.receiveReceivedList.First is { } node)
-            {// ReceivedList -> DisposedList
+            var keepReadable = this.IsClient && (this.IsClosed || lastRequestId != 0); // A server cannot respond anymore. If all end although the connection is not closed here, it is not registered, so nothing would release the stream of a reader that has stopped.
+            var node = this.receiveReceivedList.First;
+            while (node is not null)
+            {
+                var nextNode = node.Next; // Remove() detaches the node, so read the successor first.
                 var transmission = node.Value;
-                this.receiveReceivedList.Remove(node);
-                this.receiveDisposedList.AddLast(node);
-                transmission.ReceivedOrDisposedMics = currentMics;
-                transmission.DisposeTransmission();
+                if ((lastRequestId == 0 || TransmissionSequence.IsUpTo(transmission.TransmissionId, lastRequestId)) &&
+                    (!keepReadable || !transmission.IsReadableAfterClose(currentMics, true)))
+                {// ReceivedList -> DisposedList
+                    this.receiveReceivedList.Remove(node);
+                    this.receiveDisposedList.AddLast(node);
+                    transmission.ReceivedOrDisposedMics = currentMics;
+                    transmission.DisposeTransmission();
+                }
+
+                node = nextNode;
+            }
+
+            if (lastRequestId == 0)
+            {
+                this.ReleaseEarlyGenes(long.MaxValue);
             }
         }
+    }
+
+    /// <summary>
+    /// Determines whether a closed connection still holds a stream whose received data is being read (see <see cref="CloseReceiveTransmission"/>).
+    /// </summary>
+    /// <param name="currentMics">The current time.</param>
+    /// <returns><see langword="true"/> if disposing the connection would end such a stream.</returns>
+    internal bool HasReadableStream(long currentMics)
+    {
+        if (this.ReceiveTransmissionsCount == 0)
+        {// The usual case: nothing to lock.
+            return false;
+        }
+
+        using (this.receiveTransmissions.LockObject.EnterScope())
+        {
+            for (var node = this.receiveReceivedList.First; node is not null; node = node.Next)
+            {
+                if (node.Value.IsReadableAfterClose(currentMics, false))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -1711,6 +2338,19 @@ ProcessGene:
     {
         this.CloseSendTransmission();
         this.CloseReceiveTransmission();
+    }
+
+    /// <summary>
+    /// Releases the transmissions of the requests that have ended with a closing, while the connection is open for later ones.
+    /// </summary>
+    /// <param name="lastRequestId">The last request that has ended, or 0 if there is none.</param>
+    internal void CloseEarlierTransmissions(uint lastRequestId)
+    {
+        if (lastRequestId != 0)
+        {
+            this.CloseSendTransmission(lastRequestId);
+            this.CloseReceiveTransmission(lastRequestId);
+        }
     }
 
     internal virtual void OnStateChanged()
@@ -1728,7 +2368,7 @@ ProcessGene:
         uint transmissionId;
         do
         {// A sequence from a random start: a random id could be that of an ended receive transmission, which stays registered for a while.
-            this.lastTransmissionId += TransmissionIdStep;
+            this.lastTransmissionId += TransmissionSequence.Step;
             transmissionId = this.lastTransmissionId;
         }
         while (transmissionId == 0 || this.sendTransmissions.TransmissionIdChain.ContainsKey(transmissionId));

@@ -66,6 +66,7 @@ public class RelayCircuit
     private readonly ILogger logger;
     private readonly RelayNode.GoshujinClass relayNodes = new();
     private readonly SemaphoreSlim mutationLock = new(1, 1);
+    private readonly RelaySalt salt = new(); // One counter for all keys of the circuit: a relay keeps its keys when another relay is added.
 
     private volatile RelayKey relayKey = new();
     private long lastPingMics;
@@ -109,7 +110,9 @@ public class RelayCircuit
     /// <param name="assignRelayResponse">The response of the relay node.</param>
     /// <param name="clientConnection">The connection to the relay node, created by <see cref="NetTerminal.ConnectForRelay"/>. The circuit holds its own reference, so the caller disposes the connection once after this method. The circuit is closed if the connection is closed.</param>
     /// <returns>The result. The whole circuit is closed if the previous relay could not be extended.</returns>
-    /// <remarks>An outgoing circuit can have up to five relays, and an incoming circuit one relay.</remarks>
+    /// <remarks>An outgoing circuit can have up to five relays, and an incoming circuit one relay.<br/>
+    /// When a relay is added to a circuit that already has relays, the connections that use the circuit are closed:
+    /// their servers know them by the address of the relay that was the last one, and this relay forwards only to the new relay from now on. Connect again after the circuit is complete.</remarks>
     public async Task<RelayResult> AddRelay(AssignRelayBlock assignRelayBlock, AssignRelayResponse assignRelayResponse, ClientConnection clientConnection)
     {
         if (assignRelayResponse.Result != RelayResult.Success)
@@ -196,6 +199,13 @@ public class RelayCircuit
             {
                 await this.CloseCore().ConfigureAwait(false);
                 return RelayResult.ConnectionFailure;
+            }
+
+            if (lastConnection is not null)
+            {// The exit of the circuit has moved. Servers bound the existing connections to the old exit, which is an inner relay now.
+             // Their packets would leave through the new exit and be dropped, and nothing would tell the application before the timeouts.
+             // The new key is published, so a handshake that began with the old one is rejected and no connection escapes.
+                this.netTerminal.ConnectionTerminal.CloseRelayedConnections(this.IsIncoming);
             }
 
             return RelayResult.Success;
@@ -418,7 +428,7 @@ public class RelayCircuit
 
     private void ResetRelayKeyInternal()
     {// using (this.relayNodes.LockObject.EnterScope())
-        this.relayKey = new(this.relayNodes);
+        this.relayKey = new(this.relayNodes, this.salt);
     }
 
     private void KeepAliveInternal()
@@ -465,11 +475,6 @@ public class RelayCircuit
         if (this.relayNodes.RelayIdChain.ContainsKey(relayId))
         {
             return RelayResult.DuplicateRelayId;
-        }
-
-        if (this.relayNodes.EndpointChain.ContainsKey(endpoint))
-        {
-            return RelayResult.DuplicateEndpoint;
         }
 
         return RelayResult.Success;

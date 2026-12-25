@@ -144,6 +144,7 @@ public sealed partial class TrustSource<T>
 
     /// <summary>
     /// Adds an observation. The oldest observation is discarded when the capacity is reached. If another value becomes trusted, the collection is cleared.
+    /// The trusted value is no longer trusted when its last observation has been discarded.
     /// </summary>
     /// <param name="value">The observed value.</param>
     public void Add(T value)
@@ -214,6 +215,12 @@ public sealed partial class TrustSource<T>
                     {// Fix -> Unfix
                         this.ClearInternal();
                     }
+                }
+
+                if (this.isFixed && !this.counters.ValueChain.TryGetValue(this.fixedValue!, out _))
+                {// No observation of the fixed value is left in the window: it is no longer trusted. The observations are kept, so the source is inconsistent until one value has half of them.
+                    this.isFixed = false;
+                    this.fixedValue = default;
                 }
             }
             else

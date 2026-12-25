@@ -32,6 +32,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="xUnitTest" />
     <InternalsVisibleTo Include="Netsphere.CoreBenchmarks" />
+    <InternalsVisibleTo Include="Netsphere.LinkBenchmarks" />
   </ItemGroup>
 
   <ItemGroup>

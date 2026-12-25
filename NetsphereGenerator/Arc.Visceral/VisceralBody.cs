@@ -52,7 +52,7 @@ public class VisceralBody<T>
 
     public void ReportDiagnostic(DiagnosticDescriptor descriptor, Location? location, params object?[]? messageArgs)
     {
-        var diagnostic = Diagnostic.Create(descriptor, location, messageArgs);
+        var diagnostic = Diagnostic.Create(descriptor, this.GetReportableLocation(location), messageArgs);
         this.ReportDiagnostic(diagnostic);
     }
 
@@ -70,12 +70,20 @@ public class VisceralBody<T>
     {
         foreach (var x in this.DiagnosticItems)
         {
-            var diagnostic = Diagnostic.Create(x.Descriptor, x.Location, x.Args);
+            var diagnostic = Diagnostic.Create(x.Descriptor, this.GetReportableLocation(x.Location), x.Args);
             this.ReportDiagnostic(diagnostic);
         }
 
         this.DiagnosticItems.Clear();
     }
+
+    /// <summary>
+    /// Gets the location with which a diagnostic can be reported.
+    /// </summary>
+    /// <param name="location">The location of the symbol.</param>
+    /// <returns>The location, or one without a file.</returns>
+    public virtual Location? GetReportableLocation(Location? location)
+        => location;
 
     public T? Add(T t)
     {

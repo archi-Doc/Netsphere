@@ -76,9 +76,10 @@ public class TransmissionRecordAuditTest
             Assert.Null(FindRecord(server, 7));
             Assert.Empty(GetDisposedRecords(server));
 
-            // The id is free again, so this is another request.
+            // The client does not resend anymore, so this is a copy of the datagram. The server still remembers the id, and does not handle the request again.
             ReceiveFirstGene(server, 7, 1, responder.DataId);
-            Assert.Equal(2, responder.Count);
+            Assert.Equal(1, responder.Count);
+            Assert.Null(FindRecord(server, 7));
         }
         finally
         {

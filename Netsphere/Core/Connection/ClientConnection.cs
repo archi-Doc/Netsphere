@@ -13,7 +13,7 @@ namespace Netsphere;
 /// </summary>
 /// <remarks>
 /// Get a connection from <see cref="NetTerminal.Connect"/>, which can return the same instance to several callers. Dispose it once for each successful call.<br/>
-/// Operations can overlap, up to <see cref="ConnectionAgreement.MaxTransmissions"/>. Further operations wait.<br/>
+/// Operations can overlap, up to <see cref="ConnectionAgreement.MaxTransmissions"/>. Further operations wait, except those that open a stream to the peer or use a <see cref="ResponseChannel{TResponse}"/>: they report <see cref="NetResult.NoTransmission"/> at once.<br/>
 /// A request returns <see cref="NetResult.Timeout"/> when the connected node neither acknowledges it nor sends a part of the response for <see cref="ConnectionAgreement.TransmissionTimeout"/>. Pass a cancellation token to limit the whole operation.
 /// </remarks>
 [ValueLinkObject(Isolation = IsolationLevel.Serializable, Restricted = true)]
@@ -46,9 +46,36 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
     /// </summary>
     internal bool IsReverse { get; }
 
+    /// <summary>
+    /// Gets or sets a value indicating whether <see cref="NetTerminal.ConnectForRelay"/> created this connection in order to add a relay to a circuit. It belongs to the circuit, which changes its route and closes it, so it is not returned by <see cref="NetTerminal.Connect"/>.
+    /// </summary>
+    internal bool IsRelayControl { get; set; }
+
+    /// <summary>
+    /// Gets a value indicating whether <see cref="SendOpeningKnock"/> has something to do.
+    /// </summary>
+    internal bool IsOpeningKnockPending
+        => Volatile.Read(ref this.openingKnocks) > 0;
+
+    /// <summary>
+    /// Gets or sets the time of the closing after which the peer keeps its side for a while, so that the connection can be opened again without a handshake.<br/>
+    /// A later closing does not change it if no packet of the peer has arrived since the connection was opened again: the peer may not know that it was open, and it releases its side as if nothing had happened.
+    /// </summary>
+    internal long ClosedMics { get; set; } // lock (this.clientConnections.SyncObject)
+
+    private const int MaxOpeningKnocks = (int)(NetConstants.ConnectionClosedToDisposalMics / 1_000_000); // One per second: the peer releases its closed side after this time.
+
     private CancellationTokenSource cts = new();
 
     private int openCount;
+
+    private long openedAgainMics; // When the application opened the closed connection again, or 0.
+
+    private int openingKnocks; // How many knocks can still tell the peer that Connect() has returned the connection again.
+
+    private uint openingRequestId; // The last request before that.
+
+    private int openingSendCount; // The number of genes that had been sent before that.
 
     private ServerConnection? bidirectionalConnection;
 
@@ -160,7 +187,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             if (transmissionAndTimeout.Transmission is null)
             {
                 rentMemory.Return();
-                return this.NoTransmissionResult(cancellationToken);
+                return transmissionAndTimeout.Result;
             }
 
             var tcs = new TaskCompletionSource<NetResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -227,7 +254,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             if (transmissionAndTimeout.Transmission is null)
             {
                 rentMemory.Return();
-                return new(this.NoTransmissionResult(cancellationToken));
+                return new(transmissionAndTimeout.Result);
             }
 
             var tcs = new TaskCompletionSource<NetResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -236,7 +263,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
                 if (receiveTransmission is null)
                 {
                     rentMemory.Return();
-                    return new(this.NoTransmissionResult(cancellationToken));
+                    return new(NetResult.Closed);
                 }
 
                 var result = transmissionAndTimeout.Transmission.SendBlock(0, dataId, rentMemory, default);
@@ -511,7 +538,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             if (transmissionAndTimeout.Transmission is null)
             {
                 rentMemory.Return();
-                return (this.NoTransmissionResult(cancellationToken), default);
+                return (transmissionAndTimeout.Result, default);
             }
 
             var tcs = new TaskCompletionSource<NetResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -519,7 +546,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             if (receiveTransmission is null)
             {
                 rentMemory.Return();
-                return (this.NoTransmissionResult(cancellationToken), default);
+                return (NetResult.Closed, default);
             }
 
             var result = transmissionAndTimeout.Transmission.SendBlock(0, dataId, rentMemory, default);
@@ -599,7 +626,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
     /// <summary>
     /// Verifies a token for this connection and caches it only after the server accepts it.
     /// </summary>
-    /// <param name="token">A token signed with this connection's salt.</param>
+    /// <param name="token">A token signed for this connection (<see cref="AuthenticationToken.CreateAndSign(SeedKey, Connection)"/> with this connection).</param>
     /// <returns>Success for the established identity, InvalidData for an invalid token, or InvalidOperation for a different identity.</returns>
     public async Task<NetResult> SetAuthenticationToken(AuthenticationToken token)
     {
@@ -635,7 +662,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         {
             if (transmissionAndTimeout.Transmission is null)
             {
-                return new(this.NoTransmissionResult(cancellationToken), 0, default);
+                return new(transmissionAndTimeout.Result, 0, default);
             }
 
             var tcs = new TaskCompletionSource<NetResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -643,7 +670,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
             {
                 if (receiveTransmission is null)
                 {
-                    return new(this.NoTransmissionResult(cancellationToken), 0, default);
+                    return new(NetResult.Closed, 0, default);
                 }
 
                 var result = transmissionAndTimeout.Transmission.SendBlock(1, dataId, data, default);
@@ -693,7 +720,7 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         if (receiveTransmission is null)
         {
             sendTransmission.Dispose();
-            channel.Invoke(this.NoTransmissionResult());
+            channel.Invoke(NetResult.Closed);
             return;
         }
 
@@ -719,14 +746,14 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         {
             if (transmissionAndTimeout.Transmission is null)
             {
-                return (this.NoTransmissionResult(cancellationToken), default);
+                return (transmissionAndTimeout.Result, default);
             }
 
             var tcs = new TaskCompletionSource<NetResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
             receiveTransmission = this.TryCreateReceiveTransmission(transmissionAndTimeout.Transmission.TransmissionId, tcs, requestStream: transmissionAndTimeout.Transmission);
             if (receiveTransmission is null)
             {
-                return (this.NoTransmissionResult(cancellationToken), default);
+                return (NetResult.Closed, default);
             }
 
             var result = transmissionAndTimeout.Transmission.SendBlock(1, dataId, data, default);
@@ -914,9 +941,6 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
     public void Close()
         => this.Dispose();
 
-    internal ServerConnection? DetachBidirectionalConnection()
-        => Interlocked.Exchange(ref this.bidirectionalConnection, null);
-
     internal bool TryClearBidirectionalConnection(ServerConnection expected)
         => ReferenceEquals(Interlocked.CompareExchange(ref this.bidirectionalConnection, null, expected), expected);
 
@@ -936,6 +960,61 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
     internal void SetOpenCount(int count)
     {
         Volatile.Write(ref this.openCount, count);
+    }
+
+    /// <summary>
+    /// Opens the closed connection again. No packet is sent, because the first request opens the side of the peer.
+    /// </summary>
+    internal void OpenAgain()
+    {// lock (this.clientConnections.SyncObject)
+        this.openedAgainMics = Mics.FastSystem;
+        this.PrepareOpeningKnocks();
+        this.Authenticated = false;
+        this.ChangeStateInternal(State.Open);
+
+        if (Mics.FastSystem - this.ClosedMics > NetConstants.ConnectionClosedToDisposalMics / 2)
+        {// The peer is going to release its side soon, so do not wait for the first request.
+            this.SendOpeningKnock();
+        }
+    }
+
+    /// <summary>
+    /// Keeps the open connection from now on, because the application has connected again.
+    /// </summary>
+    internal void KeepOpen()
+    {// lock (this.clientConnections.SyncObject)
+        this.PrepareOpeningKnocks(); // The peer still counts from the last packet, and would close the connection earlier.
+        this.UpdateLastEventMics();
+    }
+
+    /// <summary>
+    /// Determines whether the application has opened the connection again after a closing that has ended a request.<br/>
+    /// The peer sends a close frame for each side of a bidirectional connection, and both nodes can close a connection at the same time. So a frame can arrive when the application has already connected again. It ends no request that has not ended before.
+    /// </summary>
+    /// <param name="requestId">The last request that has ended with a closing of the peer, or 0.</param>
+    /// <returns><see langword="true"/> if the closing does not concern the connection anymore.</returns>
+    internal bool IsOpenedAgainAfter(uint requestId)
+        => this.openedAgainMics != 0 &&
+        Mics.FastSystem - this.openedAgainMics < NetConstants.ConnectionClosedToDisposalMics && // A later frame reports another closing, although no request has arrived at the peer in between.
+        this.HasClosedSince(requestId);
+
+    /// <summary>
+    /// Tells the peer that <see cref="NetTerminal.Connect"/> has returned the connection again, as long as no request does it. This method is called every second.<br/>
+    /// The peer keeps an idle connection, and its closed side after a closing, for a limited time only. A request that is sent later would not be answered, although the connection is open here.
+    /// </summary>
+    internal void SendOpeningKnock()
+    {// lock (this.clientConnections.SyncObject): the knock must not follow the close frame of the next closing.
+        var lastRequestId = this.LastRequestId;
+        if (!this.IsOpen ||
+            (lastRequestId != this.openingRequestId && this.SendCount != this.openingSendCount))
+        {// It was closed again, or a request was sent, which opens the side of the peer. A request that is only created does not, for example a stream without data.
+            Volatile.Write(ref this.openingKnocks, 0);
+        }
+        else if (this.openingKnocks > 0)
+        {
+            Volatile.Write(ref this.openingKnocks, this.openingKnocks - 1);
+            this.SendKnockFrame(lastRequestId + TransmissionSequence.Step);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -959,19 +1038,24 @@ public sealed partial class ClientConnection : Connection, IClientConnectionInte
         }
         else
         {// Closed or disposed
+            if (this.Authenticated || this.openedAgainMics == 0)
+            {// The peer has confirmed the connection with a packet, or with the handshake.
+                this.ClosedMics = Mics.FastSystem;
+            }
+
             _ = this.cts.CancelAsync();
         }
     }
 
-    private NetResult NoTransmissionResult(CancellationToken cancellationToken = default)
-    {// Tells why a transmission could not be created: the connection may have been closed in the meantime.
-        if (cancellationToken.IsCancellationRequested)
-        {
-            return NetResult.Canceled;
-        }
-
-        return this.IsActive ? NetResult.NoTransmission : NetResult.Closed;
+    private void PrepareOpeningKnocks()
+    {
+        this.openingRequestId = this.LastRequestId;
+        this.openingSendCount = this.SendCount;
+        Volatile.Write(ref this.openingKnocks, MaxOpeningKnocks);
     }
+
+    private NetResult NoTransmissionResult()
+        => this.IsActive ? NetResult.NoTransmission : NetResult.Closed; // Tells why a transmission could not be created: the connection may have been closed in the meantime.
 
     private (NetResult Result, SendTransmission? SendTransmission) PrepareSendStream(long maxLength)
     {

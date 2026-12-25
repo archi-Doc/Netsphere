@@ -42,6 +42,20 @@ public class FilterTest
     }
 
     [Fact]
+    public async Task ArgumentsKeepTheirTypes()
+    {// The generated code repeated the literals without their types, so a filter that casts an argument to long, byte, float or an enumeration failed.
+        using var connection = await this.NetUnit.NetTerminal.Connect(Alternative.NetNode, Connection.ConnectMode.NoReuse);
+        Assert.NotNull(connection);
+        var service = connection.GetService<IFilterTestService>();
+        Assert.Equal(
+            "Int32 1, Int64 -2, UInt32 3, UInt64 4, Byte 5, SByte -6, Int16 -7, UInt16 8, Single 1.5, Double 2.5, Double 9, DayOfWeek Friday, Char c, String text, Boolean True",
+            await service.GetArguments("request").WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken));
+
+        // SetArguments() is not called without arguments.
+        Assert.Equal("No arguments", await service.GetNullArguments("request").WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
     public async Task Test1Reuse()
     {
         using (var connection = await this.NetUnit.NetTerminal.Connect(Alternative.NetNode))

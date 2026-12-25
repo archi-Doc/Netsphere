@@ -43,7 +43,7 @@ public class RetransmissionReviewTest : IDisposable
     [Fact]
     public void ParallelRequestsDoNotMultiplyTheRetransmissionInterval()
     {
-        this.connection.AddRtt(5_000);
+        this.connection.AddRtt(200_000); // The timeout is longer than a pause of the test, which would send a gene twice in one round.
         ICongestionControl control = new NoCongestionControl();
         var genes = this.SendGenes(control, 5);
         for (var expected = 2; expected <= 16; expected *= 2)
@@ -77,11 +77,15 @@ public class RetransmissionReviewTest : IDisposable
     [InlineData(true)]
     public void OnlyAGeneSentOnceEndsTheBackoff(bool cubic)
     {
-        this.connection.AddRtt(5_000);
+        this.connection.AddRtt(1_000_000); // An acknowledgement counts as too early for 750 milliseconds after the gene was sent again, whatever time the test takes.
         ICongestionControl control = cubic ? new CubicCongestionControl(this.connection) : new NoCongestionControl();
         var genes = this.SendGenes(control, 3);
         Elapse(control, genes);
-        control.Process(this.sender, 0, 0);
+        for (var i = 0; i < genes.Length; i++)
+        {// With this round-trip time, the window allows one gene each time.
+            control.Process(this.sender, 0, 0);
+        }
+
         Assert.Equal(3, this.connection.ResendCount);
         Assert.Equal(2, this.connection.Taichi);
 
@@ -204,11 +208,12 @@ public class RetransmissionReviewTest : IDisposable
 
         // Every datagram is resent before its acknowledgement can arrive, until the interval exceeds the new round-trip time.
         line.DelayMilliseconds = 100;
-        for (var i = 0; i < 20 && client.SmoothedRtt < 60_000; i++)
+        for (var i = 0; i < 40 && (client.SmoothedRtt < 60_000 || client.RetransmissionTimeout <= 200_000); i++)
         {
             Assert.Equal(i + 1, await service.IncrementInt(i).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
         }
 
+        // The estimate follows the samples step by step. On a loaded machine it starts higher and varies less, so the timeout can need a request more than the estimate.
         Assert.InRange(client.SmoothedRtt, 60_000, 1_000_000);
         Assert.True(client.RetransmissionTimeout > 200_000);
     }

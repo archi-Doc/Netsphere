@@ -31,9 +31,20 @@ public sealed partial class ServerConnection : Connection, IEquatable<ServerConn
 
     internal ushort InnerRelayId { get; set; }
 
+    /// <summary>
+    /// Gets or sets the node that the connect packet named as its sender, until <see cref="ConfirmSourceNode"/> records it.
+    /// </summary>
+    internal NetNode? SourceNode
+    {
+        get => Volatile.Read(ref this.sourceNode);
+        set => Volatile.Write(ref this.sourceNode, value);
+    }
+
     private ServerConnectionContext context;
 
     private ClientConnection? bidirectionalConnection;
+
+    private NetNode? sourceNode;
 
     #endregion
 
@@ -129,11 +140,17 @@ public sealed partial class ServerConnection : Connection, IEquatable<ServerConn
     public void Close()
         => this.Dispose();
 
-    internal ClientConnection? DetachBidirectionalConnection()
-        => Interlocked.Exchange(ref this.bidirectionalConnection, null);
-
     internal bool TryClearBidirectionalConnection(ClientConnection expected)
         => ReferenceEquals(Interlocked.CompareExchange(ref this.bidirectionalConnection, null, expected), expected);
+
+    internal void ConfirmSourceNode()
+    {// Called when the first packet of the connection has been authenticated: the client holds the key that the node names, and it has received the response of the handshake at the address.
+        // Until then the node is a claim of a plaintext datagram, which must not become a confirmed node.
+        if (Interlocked.Exchange(ref this.sourceNode, null) is { } node)
+        {
+            this.NetTerminal.NetStats.NodeControl.TryAddActiveNode(node);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal override void UpdateLastEventMics()

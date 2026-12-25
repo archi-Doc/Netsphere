@@ -6,10 +6,15 @@ namespace Netsphere;
 
 internal readonly struct SendTransmissionAndTimeout : IDisposable
 {
-    public SendTransmissionAndTimeout(SendTransmission? transmission, TimeSpan timeout)
+    public SendTransmissionAndTimeout(SendTransmission transmission, TimeSpan timeout)
     {
         this.Transmission = transmission;
         this.Timeout = timeout;
+    }
+
+    public SendTransmissionAndTimeout(NetResult result)
+    {
+        this.Result = result;
     }
 
     public void Dispose()
@@ -17,4 +22,5 @@ internal readonly struct SendTransmissionAndTimeout : IDisposable
 
     public readonly SendTransmission? Transmission;
     public readonly TimeSpan Timeout;
+    public readonly NetResult Result; // Why there is no transmission.
 }
