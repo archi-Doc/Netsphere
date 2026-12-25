@@ -57,11 +57,6 @@ public sealed partial class TrustSource<T>
             this.Value = default!;
         }
 
-        public Item(T value)
-        {
-            this.Value = value;
-        }
-
         [Key(0)]
         public T Value { get; set; }
 
@@ -79,11 +74,6 @@ public sealed partial class TrustSource<T>
         public Counter()
         {
             this.Value = default!;
-        }
-
-        public Counter(T value)
-        {
-            this.Value = value;
         }
 
         [Key(0)]

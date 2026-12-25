@@ -312,6 +312,10 @@ public partial class RelayAgent
                 goto Exit;
             }
 
+            // The owner of the exchange is alive. Its control connection carries no packets of its own while the relay is in use,
+            // and must not be closed as unused. Packets with the outer relay id are not authenticated, so they do not count.
+            serverConnection.UpdateLastEventMics();
+
             // Since it comes from the inner, it is a packet that starts with RelayHeader.
             if (span.Length < RelayHeader.Length)
             {// Invalid data
@@ -381,7 +385,9 @@ public partial class RelayAgent
                     MemoryMarshal.Write(span, relayHeader.NetAddress.RelayId); // DestinationRelayId
 
                     var packetType = MemoryMarshal.Read<Netsphere.Packet.PacketType>(span.Slice(sizeof(RelayId) + sizeof(uint)));
-                    var operation = packetType == Packet.PacketType.Connect ? EndpointOperation.SetUnrestricted : EndpointOperation.Update;
+                    // Only the client side of a connection sends Connect and Protected. Protected opens the path for the replies again
+                    // after the grant has expired or was removed from the cache; the packets of an inner server (responses) open nothing.
+                    var operation = packetType is Packet.PacketType.Connect or Packet.PacketType.Protected ? EndpointOperation.SetUnrestricted : EndpointOperation.Update;
 
                     // Close -> EndPointOperation.SetRestricted ?
 
@@ -463,19 +469,21 @@ public partial class RelayAgent
                 var ep2 = this.GetEndPointCore(new(endpoint), EndpointOperation.Lookup); // Unknown senders must not fill the cache.
                 if (!ep2.Unrestricted)
                 {// Restricted
-                    if (exchange.AllowUnknownIncoming &&
-                       exchange.RestrictedIntervalMics != 0 &&
+                    if (exchange.RestrictedIntervalMics != 0 &&
                        Mics.FastSystem > exchange.LastRestrictedMics + exchange.RestrictedIntervalMics)
-                    {// Unknown incoming
-                        goto AcceptIncoming;
-                    }
-
-                    if (exchange.AllowOpenSesami)
-                    {// Open sesami
-                        var packetType = MemoryMarshal.Read<Netsphere.Packet.PacketType>(span.Slice(sizeof(uint)));
-                        if (packetType == Packet.PacketType.OpenSesami)
-                        {
+                    {// Every packet of an unknown node costs a relay point, so both kinds share the one packet per interval.
+                        if (exchange.AllowUnknownIncoming)
+                        {// Unknown incoming
                             goto AcceptIncoming;
+                        }
+
+                        if (exchange.AllowOpenSesami)
+                        {// Open sesami
+                            var packetType = MemoryMarshal.Read<Netsphere.Packet.PacketType>(span.Slice(sizeof(uint)));
+                            if (packetType == Packet.PacketType.OpenSesami)
+                            {
+                                goto AcceptIncoming;
+                            }
                         }
                     }
 
@@ -602,14 +610,39 @@ Exit:
                 return (null, false);
             }
 
-            this.netTerminal.NetStats.TryCreateEndpoint(ref netAddress, EndpointResolution.PreferIpv6, out var endpoint);
+            // The key has a single address family. Unlike NetStats.TryCreateEndpoint(), the own address is not replaced with the loopback address:
+            // the reply would come from an address that neither this cache nor the connection of the inner node knows.
+            NetEndpoint endpoint = default;
+            if (!netAddress.TryCreateIpv6(ref endpoint))
+            {
+                netAddress.TryCreateIpv4(ref endpoint);
+            }
+
+            if (this.endPointCache.Count >= EndPointCacheSize)
+            {// Make room by removing the endpoint that was not used for the longest time, but keep the endpoints that hold a grant:
+             // restricted endpoints are added for anyone (replies to unknown senders), and a connection without its grant receives nothing anymore.
+                var currentMics = Mics.FastSystem;
+                var victim = this.endPointCache.LinkedListChain.First;
+                while (victim is not null && victim.UnrestrictedMics != 0 && currentMics - victim.UnrestrictedMics <= UnrestrictedRetensionMics)
+                {
+                    victim = victim.LinkedListLink.Next;
+                }
+
+                if (victim is null)
+                {// Every endpoint holds a grant. Only another grant replaces the oldest one.
+                    if (operation != EndpointOperation.SetUnrestricted)
+                    {// Resolved, but not cached.
+                        return (endpoint.EndPoint, false);
+                    }
+
+                    victim = this.endPointCache.LinkedListChain.First;
+                }
+
+                victim?.Goshujin = default;
+            }
+
             item = new(netAddress, endpoint.EndPoint);
             this.endPointCache.Add(item);
-            if (this.endPointCache.Count > EndPointCacheSize &&
-                this.endPointCache.LinkedListChain.First is { } i)
-            {
-                i.Goshujin = default;
-            }
         }
         else
         {

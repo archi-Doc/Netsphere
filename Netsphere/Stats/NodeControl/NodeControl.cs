@@ -154,9 +154,8 @@ public sealed partial class NodeControl
     /// </summary>
     public void FromLifelineNodeToActiveNode()
     {
-        if (this.CountActive >= SufficientActiveNodes ||
-            this.CountActive >= this.CountLinfelineOnline)
-        {
+        if (this.CountActive >= SufficientActiveNodes)
+        {// The number of online lifeline nodes is not compared: the active nodes can be other nodes.
             return;
         }
 
@@ -221,6 +220,11 @@ public sealed partial class NodeControl
                     if (!x.Address.IsValidIpv4AndIpv6 ||
                         ownNode?.Address.Equals(x.Address) == true)
                     {// Non-dual address or own address
+                        continue;
+                    }
+
+                    if (!x.IsVerified)
+                    {// Known only from another node. It would be stored as a lifeline node with a successful connection.
                         continue;
                     }
 
@@ -482,10 +486,12 @@ public sealed partial class NodeControl
         {
             try
             {
-                while (!reader.End)
-                {
+                var count = 0;
+                while (!reader.End && count++ < GetActiveNodesMax)
+                {// A node sends at most GetActiveNodesMax nodes. Without the limit, a single message could replace the whole list.
                     var node = TinyhandSerializer.DeserializeObject<ActiveNode>(ref reader);
                     if (node is null || !node.Validate() ||
+                        node.LastConnectedMics <= 0 || // Not the time of a connection.
                         node.LastConnectedMics > Mics.FastCorrected + FutureConnectedToleranceMics)
                     {// A gossiped time far in the future would replace the stored key for the address and pin the entry at the head of the list.
                         continue;
@@ -495,6 +501,7 @@ public sealed partial class NodeControl
                     {// Exists
                         if (item.LastConnectedMics < node.LastConnectedMics)
                         {// Replace
+                            node.IsVerified = item.IsVerified && item.PublicKey.Equals(node.PublicKey); // The same node stays verified. With another key, it is a node that this node has not connected to.
                             item.Goshujin = default;
                             node.Goshujin = this.activeNodes;
                         }
@@ -560,6 +567,12 @@ public sealed partial class NodeControl
                 if (result == ConnectionResult.Success)
                 {
                     var item2 = this.activeNodes.AddressChain.FindFirst(node.Address);
+                    if (item2 is not null && !item2.PublicKey.Equals(node.PublicKey))
+                    {// The entry holds another key for the address (gossip can replace it). The connected node takes its place.
+                        item2.Goshujin = default;
+                        item2 = default;
+                    }
+
                     if (item2 is not null)
                     {
                         item2.ConnectionSucceeded();
@@ -570,9 +583,6 @@ public sealed partial class NodeControl
                         item2.ConnectionSucceeded();
                         item2.Goshujin = this.activeNodes;
                     }
-                }
-                else if (result == ConnectionResult.Failure)
-                {
                 }
             }
         }
@@ -588,6 +598,14 @@ public sealed partial class NodeControl
         using (this.activeNodes.LockObject.EnterScope())
         {
             var item = this.activeNodes.AddressChain.FindFirst(node.Address);
+            if (item is not null &&
+                result == ConnectionResult.Success &&
+                !item.PublicKey.Equals(node.PublicKey))
+            {// The entry holds another key for the address (gossip can replace it). The connected node takes its place.
+                item.Goshujin = default;
+                item = default;
+            }
+
             if (item is not null)
             {
                 if (result == ConnectionResult.Success)
@@ -747,7 +765,8 @@ public sealed partial class NodeControl
 
         if (trimActive)
         {
-            var range = MicsRange.FromPastToFastCorrected(OnlineValidMics);
+            var now = Mics.FastCorrected;
+            var range = new MicsRange(now - OnlineValidMics, now + FutureConnectedToleranceMics); // ProcessGetActiveNodes() accepts a time within the same tolerance.
             TemporaryList<ActiveNode> deleteList = default;
             foreach (var x in this.activeNodes)
             {

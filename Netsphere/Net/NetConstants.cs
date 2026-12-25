@@ -59,6 +59,7 @@ public static class NetConstants
     internal const bool LogLowLevelNet = false;
     internal const int AckDelayMics = 10_000; // 10ms
     internal const long ConnectionClosedToDisposalMics = 10_000_000; // 10s
+    internal const long ConnectionReleaseMarginMics = ConnectionClosedToDisposalMics + 3_000_000; // 13s: from the closure of an idle server connection to its release (see ConnectionTerminal.Clean, which runs every second).
     internal const int TransmissionTimeoutMics = 5_000_000; // 5s: the minimum time to keep a transmission that makes no progress.
     internal const int TransmissionTimeoutMarginMics = 1_000_000; // 1s: added to ConnectionAgreement.TransmissionTimeout, so that the request itself times out first.
     internal const int TransmissionDisposalMics = 5_000_000; // 5s
@@ -74,7 +75,6 @@ public static class NetConstants
     internal const int MaxSendStreamDelayMilliseconds = 1_000;
     internal const int StreamCheckIntervalMilliseconds = 1_000; // How often a waiting stream reader checks the connection. Arriving data resumes it at once.
 
-    internal static readonly long MicsPerRound = Mics.FromMilliseconds(1);
     internal static readonly TimeSpan WaitIntervalTimeSpan = TimeSpan.FromMilliseconds(WaitIntervalMilliseconds);
     internal static readonly TimeSpan DefaultPacketTransmissionTimeout = TimeSpan.FromSeconds(2);
     internal static readonly TimeSpan DefaultTransmissionTimeout = TimeSpan.FromSeconds(4);

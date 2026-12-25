@@ -15,6 +15,8 @@ public class CubicCongestionControl : ICongestionControl
     private const double InitialCwnd = 10;
     private const double MaxCwnd = 10_000;
     private const double MinCwnd = 2;
+    private const double MinLossyCwnd = InitialCwnd; // The lower limit when packets are lost although the path is not congested (see GetMinCwnd).
+    private const double InterruptionThreshold = 0.5d; // The ratio of lost packets above which the path is not only lossy.
     private const double BurstRatio = 1.5d;
     private const double BurstRatioInv = 1.0d / BurstRatio;
     private const double Beta = 0.2d;
@@ -25,6 +27,7 @@ public class CubicCongestionControl : ICongestionControl
     private const int HystartRttSamples = 8;
     private const int HystartMinEta = 4_000;
     private const int HystartMaxEta = 16_000;
+    private const int MaxFreeNodes = 1_024;
 
     /// <summary>
     /// Calculates an approximate cubic root.
@@ -57,6 +60,8 @@ public class CubicCongestionControl : ICongestionControl
         this.cwnd = InitialCwnd;
         this.ssthresh = MaxCwnd;
         this.slowstart = true;
+        this.capacity = 1; // An unused window lets one gene through at once.
+        this.capacityInt = 1;
         this.UpdateRegen();
 
         if (NetConstants.LogLowLevelNet &&
@@ -123,6 +128,7 @@ public class CubicCongestionControl : ICongestionControl
     private readonly Lock lockObject = new();
     private readonly UnorderedLinkedList<SendGene> genesInFlight = new(); // Retransmission mics, gene
     private readonly Queue<SendGene> genesLossDetected = new();
+    private readonly Stack<UnorderedLinkedList<SendGene>.Node> freeNodes = new(); // Detached nodes of genesInFlight, used again to avoid an allocation per gene.
 
     // Smoothing transmissions
     private double capacity; // Equivalent to cwnd, but increases gradually to prevent mass transmission at once.
@@ -135,6 +141,7 @@ public class CubicCongestionControl : ICongestionControl
     // Cubic
     private bool capacityLimited;
     private int cubicCount;
+    private long cubicIntervalMics; // Time covered by cubicCount.
     private int ackCount;
     private double increasePerAck; // 1 / this.cnt
     private double cwnd; // Upper limit of the total number of genes in-flight.
@@ -174,6 +181,12 @@ public class CubicCongestionControl : ICongestionControl
             {
                 this.genesInFlight.MoveToLast(node);
             }
+            else if (this.freeNodes.TryPop(out var free))
+            {
+                free.UnsafeChangeValue(sendGene);
+                this.genesInFlight.AddLast(free);
+                sendGene.Node = free;
+            }
             else
             {
                 sendGene.Node = this.genesInFlight.AddLast(sendGene);
@@ -200,8 +213,7 @@ public class CubicCongestionControl : ICongestionControl
             if (sendGene.Node is UnorderedLinkedList<SendGene>.Node node)
             {
                 // Console.WriteLine($"RemoveInFlight {this.Connection.IsClient} {sendGene.GeneSerial}/{sendGene.SendTransmission.GeneSerialMax}");
-                this.genesInFlight.Remove(node);
-                sendGene.Node = default;
+                this.ReleaseNode(sendGene, node);
             }
         }
     }
@@ -244,6 +256,7 @@ public class CubicCongestionControl : ICongestionControl
 
             // CongestionControl: Cubic (cwnd)
             this.capacityLimited |= (this.genesInFlight.Count * 8) >= (this.capacityInt * 7);
+            this.cubicIntervalMics += elapsedMics;
             if (this.cubicCount++ >= CubicThreshold)
             {
                 if (this.capacityLimited)
@@ -258,8 +271,13 @@ public class CubicCongestionControl : ICongestionControl
                         // Console.WriteLine($"cwnd:{this.cwnd:F2} {this.increasePerAck:F3} k:{this.k:F2} tcp:{this.tcpCwnd:F2}");
                     }
                 }
+                else if (this.epochStart != 0)
+                {// The window was not in use, so this interval does not belong to the cubic epoch. Otherwise the window would jump far above the last maximum after a pause.
+                    this.epochStart = Math.Min(this.epochStart + this.cubicIntervalMics, Mics.FastSystem);
+                }
 
                 this.cubicCount = 0;
+                this.cubicIntervalMics = 0;
                 this.ackCount = 0;
             }
 
@@ -316,9 +334,10 @@ public class CubicCongestionControl : ICongestionControl
                 this.logger?.GetWriter(LogLevel.Debug)?.Write($"+{this.positiveFactor:F3} -{this.negativeFactor:F3} : {failureRatio:F3} power {this.power:F3}");
             }
 
+            var lossRatio = this.negativeFactor / (this.positiveFactor + this.negativeFactor);
             this.positiveFactor = 0;
             this.negativeFactor = 0;
-            this.Brake();
+            this.Brake(lossRatio);
         }
         else
         {
@@ -329,7 +348,7 @@ public class CubicCongestionControl : ICongestionControl
         }
     }
 
-    private void Brake()
+    private void Brake(double lossRatio)
     {
         this.brakeMics = Mics.FastSystem;
         this.refractoryMics = this.brakeMics + this.Connection.SmoothedRtt;
@@ -349,13 +368,32 @@ public class CubicCongestionControl : ICongestionControl
             this.lastMaxCwnd = this.cwnd;
         }
 
+        var minCwnd = Math.Min(this.cwnd, this.GetMinCwnd(lossRatio)); // A loss never raises the window.
         this.cwnd *= 1 - Beta;
-        if (this.cwnd < MinCwnd)
+        if (this.cwnd < minCwnd)
         {
-            this.cwnd = MinCwnd;
+            this.cwnd = minCwnd;
         }
 
         this.ssthresh = this.cwnd;
+    }
+
+    private double GetMinCwnd(double lossRatio)
+    {
+        if (lossRatio >= InterruptionThreshold)
+        {// Most packets are lost: the path is interrupted, or its rate is limited far below the current one.
+            return MinCwnd;
+        }
+
+        // The packets are lost without a queue, for example by a poor radio link. A smaller window would not reduce the loss.
+        // It would only make every loss wait for the timeout, because the loss detection needs further packets that arrive after the lost one.
+        return this.IsQueueing() ? MinCwnd : MinLossyCwnd;
+    }
+
+    private bool IsQueueing()
+    {// A congested link delays the packets in its queue before it drops them. The round-trip time includes the ack delay of the peer.
+        var queueingMics = this.Connection.SmoothedRtt - this.Connection.MinimumRtt;
+        return queueingMics > (this.Connection.MinimumRtt >> 2) + NetConstants.AckDelayMics;
     }
 
     private void ProcessResend(NetSender netSender)
@@ -382,8 +420,7 @@ public class CubicCongestionControl : ICongestionControl
             this.ReportDeliveryFailure();
             if (!gene.Resend_NotThreadSafe(netSender, 0))
             {// Cannot send
-                this.genesInFlight.Remove(node);
-                gene.Node = default;
+                this.ReleaseNode(gene, node);
             }
             else
             {// Resend
@@ -434,8 +471,7 @@ public class CubicCongestionControl : ICongestionControl
 
             if (!gene.Resend_NotThreadSafe(netSender, 0))
             {// Cannot send
-                this.genesInFlight.Remove(firstNode);
-                gene.Node = default;
+                this.ReleaseNode(gene, firstNode);
             }
             else
             {// Move to the last.
@@ -444,7 +480,7 @@ public class CubicCongestionControl : ICongestionControl
         }
     }
 
-    private bool CalculateCapacity(long elapsedMics, double elapsedMilliseconds)
+    private void CalculateCapacity(long elapsedMics, double elapsedMilliseconds)
     {
         if (this.capacityInt <= this.genesInFlight.Count)
         {// Capacity limited
@@ -461,13 +497,10 @@ public class CubicCongestionControl : ICongestionControl
                     {
                         this.boostMics = this.boostMicsMax;
                     }
-
-                    return true;
                 }
                 else
                 {
                     this.boostMics -= elapsedMics;
-                    return true;
                 }
             }
             else
@@ -483,18 +516,12 @@ public class CubicCongestionControl : ICongestionControl
                     {
                         this.boostMics = this.boostMicsMax;
                     }
-
-                    return true;
-                }
-                else
-                {
-                    return true;
                 }
             }
         }
         else
         {// Not capacity limited (capacity > this.genesInFlight.Count).
-            var upperLimit = this.genesInFlight.Count + this.boost;
+            var upperLimit = this.genesInFlight.Count + Math.Max(this.boost, 1d); // At least one gene: otherwise a boost below one gene per round makes an unused window congested.
             if (this.capacity > upperLimit)
             {
                 this.capacity = upperLimit;
@@ -505,8 +532,6 @@ public class CubicCongestionControl : ICongestionControl
             {
                 this.boostMics = this.boostMicsMax;
             }
-
-            return false;
         }
     }
 
@@ -561,6 +586,13 @@ public class CubicCongestionControl : ICongestionControl
                 this.cwnd = Math.Min(cwnd, MaxCwnd);
                 return;
             }
+        }
+
+        if (this.cwnd < MinLossyCwnd && !this.IsQueueing())
+        {// After an interruption, or a series of losses that looked like one: return to the initial window as quickly as a new connection reaches it.
+            this.cwnd = Math.Min(this.cwnd + acked, MinLossyCwnd);
+            this.epochStart = 0;
+            return;
         }
 
         if (this.epochStart == 0)
@@ -638,6 +670,17 @@ public class CubicCongestionControl : ICongestionControl
         this.regen = r;
         this.boost = r * BurstRatio;
         this.boostMicsMax = (long)(this.Connection.SmoothedRtt * BurstRatioInv); // RTT / BurstRatio
+    }
+
+    private void ReleaseNode(SendGene gene, UnorderedLinkedList<SendGene>.Node node)
+    {// using (this.lockObject.EnterScope())
+        this.genesInFlight.Remove(node);
+        gene.Node = default;
+        node.UnsafeChangeValue(null!); // A detached node keeps its value, and it must not keep the gene and its transmission alive.
+        if (this.freeNodes.Count < MaxFreeNodes)
+        {
+            this.freeNodes.Push(node);
+        }
     }
 
     private void ReportDeliverySuccess()

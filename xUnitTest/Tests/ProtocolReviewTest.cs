@@ -38,8 +38,8 @@ public class ProtocolReviewTest
             BitConverter.TryWriteBytes(packet.Span.Slice(2), id);
             BitConverter.TryWriteBytes(packet.Span.Slice(6), (ushort)DataControl.Valid);
             BitConverter.TryWriteBytes(packet.Span.Slice(12), 2);
-            connection.ProcessReceive_FirstGene(default, packet);
-            connection.ProcessReceive_FirstGene(default, packet);
+            connection.ProcessReceive_FirstGene(packet);
+            connection.ProcessReceive_FirstGene(packet);
             Assert.Null(connection.AckQueue);
             Assert.Equal(NetTransmissionMode.Burst, this.GetReceivers(connection).TransmissionIdChain.FindFirst(id)!.Mode);
         }
@@ -129,10 +129,9 @@ public class ProtocolReviewTest
         try
         {
             var pending = terminal.SendAndReceive<PingPacket, PingPacketResponse>(Alternative.NetAddress, new PingPacket("timeout"), cancellationToken: TestContext.Current.CancellationToken);
-            var item = Assert.Single(this.GetPackets(terminal));
-            var memory = (BytePool.RentedMemory)item.GetType().GetProperty("MemoryOwner")!.GetValue(item)!;
+            var memory = Assert.Single(PacketTerminalAccess.GetPackets(terminal)).MemoryOwner;
             Assert.Equal(NetResult.Timeout, (await pending.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken)).Result);
-            Assert.Empty(this.GetPackets(terminal));
+            Assert.Empty(PacketTerminalAccess.GetPackets(terminal));
             Assert.Equal(0, memory.Owner!.ReferenceCount);
         }
         finally
@@ -495,14 +494,6 @@ public class ProtocolReviewTest
     private NetSender CreateSender()
         => new(this.fixture.NetUnit.NetTerminal, this.fixture.NetUnit.NetBase, this.fixture.NetUnit.ServiceProvider.GetRequiredService<LogUnit>().RootLogService.GetLogger<NetSender>());
 
-    private object[] GetPackets(PacketTerminal terminal)
-        => ((IEnumerable)typeof(PacketTerminal).GetField("items", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(terminal)!).Cast<object>().ToArray();
-
     private void ClearPackets(PacketTerminal terminal)
-    {
-        foreach (var item in this.GetPackets(terminal))
-        {
-            item.GetType().GetMethod("Remove")!.Invoke(item, null);
-        }
-    }
+        => terminal.Stop();
 }

@@ -15,7 +15,7 @@ public sealed class NetSocket
         public static void Process(object? parameter)
         {
             var core = (RecvCore)parameter!;
-            var socket = core.udp.Client;
+            var socket = core.client;
             var remoteAddress = new SocketAddress(socket.AddressFamily);
             var remoteAddressSize = remoteAddress.Size;
             var socketAddressCache = new SocketAddressCache();
@@ -93,11 +93,11 @@ public sealed class NetSocket
             // this.Thread.Priority = ThreadPriority.AboveNormal;
             this.Thread.IsBackground = true;
             this.socket = socket;
-            this.udp = udp;
+            this.client = udp.Client; // Taken here, because Stop() can dispose the UdpClient before the thread runs, and its Client is null then.
         }
 
         private readonly NetSocket socket;
-        private readonly UdpClient udp;
+        private readonly Socket client;
     }
 
     /// <summary>

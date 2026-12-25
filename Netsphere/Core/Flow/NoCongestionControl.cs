@@ -6,6 +6,8 @@ namespace Netsphere.Core;
 
 internal class NoCongestionControl : ICongestionControl
 {
+    private const int MaxFreeNodes = 1_024;
+
     public NoCongestionControl()
     {
     }
@@ -22,6 +24,7 @@ internal class NoCongestionControl : ICongestionControl
 
     private readonly Lock lockObject = new();
     private readonly OrderedMultiMap<long, SendGene> genesInFlight = new(); // Retransmission mics, gene
+    private readonly Stack<OrderedMultiMap<long, SendGene>.Node> freeNodes = new(); // Removed nodes of genesInFlight, used again to avoid an allocation per gene.
 
     #endregion
 
@@ -42,6 +45,10 @@ internal class NoCongestionControl : ICongestionControl
             {
                 this.genesInFlight.SetNodeKey(node, rto);
             }
+            else if (this.freeNodes.TryPop(out var free))
+            {
+                (sendGene.Node, _) = this.genesInFlight.Add(rto, sendGene, free);
+            }
             else
             {
                 (sendGene.Node, _) = this.genesInFlight.Add(rto, sendGene);
@@ -61,8 +68,7 @@ internal class NoCongestionControl : ICongestionControl
 
             if (sendGene.Node is OrderedMultiMap<long, SendGene>.Node node)
             {
-                this.genesInFlight.RemoveNode(node);
-                sendGene.Node = default;
+                this.ReleaseNode(sendGene, node);
             }
         }
     }
@@ -96,8 +102,7 @@ internal class NoCongestionControl : ICongestionControl
 
                 if (!gene.Resend_NotThreadSafe(netSender, addition++))
                 {// Cannot send
-                    this.genesInFlight.RemoveNode(firstNode);
-                    gene.Node = default;
+                    this.ReleaseNode(gene, firstNode);
                 }
             }
         }
@@ -107,5 +112,15 @@ internal class NoCongestionControl : ICongestionControl
 
     void ICongestionControl.AddRtt(int rttMics)
     {
+    }
+
+    private void ReleaseNode(SendGene gene, OrderedMultiMap<long, SendGene>.Node node)
+    {// using (this.lockObject.EnterScope())
+        this.genesInFlight.RemoveNode(node); // Clears the key and the value of the node.
+        gene.Node = default;
+        if (this.freeNodes.Count < MaxFreeNodes)
+        {
+            this.freeNodes.Push(node);
+        }
     }
 }

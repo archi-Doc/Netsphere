@@ -55,7 +55,7 @@ internal sealed partial class ReceiveTransmission : IDisposable
         => this.Mode == NetTransmissionMode.Disposed;
 
     /// <summary>
-    /// Gets the request stream that must be sent before the peer can respond to this transmission.
+    /// Gets the request (a block or a stream) that must be sent before the peer can respond to this transmission.
     /// </summary>
     internal SendTransmission? RequestStream { get; init; }
 
@@ -78,12 +78,16 @@ internal sealed partial class ReceiveTransmission : IDisposable
     internal Queue<int>? AckGene; // using (AckBuffer.lockObject.EnterScope())
 #pragma warning restore SA1401 // Fields should be private
 
+    private const int MaxDiscardNotices = 8; // A sender that does not understand the notice must not be kept busy by it.
+
     private readonly Lock lockObject = new();
     private volatile NetTransmissionMode mode;
     private int totalGene;
     private TaskCompletionSource<NetResponse>? receivedTcs;
     private IResponseChannelInternal? receivedNetUnion;
     private volatile int successiveReceivedPosition;
+    private int receivedEndPosition; // The highest received position plus one (Block, Stream).
+    private int discardNotices; // How often the sender has been told that this transmission was discarded.
     private int advertisedReceivePosition; // The last MaxReceivePosition reported to the sender of the stream.
     private int readerPosition = int.MaxValue; // SuccessiveReceivedPosition that the waiting stream reader needs in order to continue.
     private StreamSignal? readerSignal;
@@ -97,6 +101,25 @@ internal sealed partial class ReceiveTransmission : IDisposable
 
     public void Dispose()
         => this.Dispose(NetResult.Closed);
+
+    /// <summary>
+    /// Gets how much longer a wait continues after its time limit, because the peer has made progress since the wait started.
+    /// </summary>
+    /// <param name="startedMics">When the wait started.</param>
+    /// <param name="progressMics">When the peer last acknowledged or sent a packet of the awaited transmissions.</param>
+    /// <param name="idleTimeout">How long the wait continues without further progress.</param>
+    /// <returns>The time to wait again, or <see cref="TimeSpan.Zero"/> to end the wait.</returns>
+    internal static TimeSpan GetIdleWait(long startedMics, long progressMics, TimeSpan idleTimeout)
+    {
+        if (progressMics <= startedMics)
+        {// The peer has been silent: the time limit of the wait applies.
+            return TimeSpan.Zero;
+        }
+
+        // Timers truncate to milliseconds. Round up, so that the last fraction does not turn into a busy loop.
+        var remainingMics = progressMics + Mics.FromTimeSpan(idleTimeout) - Mics.FastSystem;
+        return remainingMics <= 0 ? TimeSpan.Zero : TimeSpan.FromMilliseconds(Math.Ceiling(remainingMics / 1_000d));
+    }
 
     internal void Dispose(NetResult result)
     {
@@ -160,16 +183,19 @@ internal sealed partial class ReceiveTransmission : IDisposable
 
     internal bool HasExpired(long currentMics, long timeoutMics)
     {// using (Connection.receiveTransmissions.LockObject.EnterScope())
-        // True if neither the peer nor the local reader has made progress within the timeout.
-        if (currentMics < this.ReceivedOrDisposedMics + timeoutMics)
-        {
-            return false;
-        }
+        // True if neither the peer nor the local reader has made progress within the timeout. The caller has checked ReceivedOrDisposedMics.
+        Debug.Assert(currentMics >= this.ReceivedOrDisposedMics + timeoutMics);
 
-        if (this.RequestStream is { } requestStream)
+        if (this.RequestStream is { } requestStream && this.Mode == NetTransmissionMode.Initial)
         {// The peer responds after it has received the whole request, so wait from the last acknowledgement of the request, as long as an idle connection is retained.
+            // Once the response has started, the rules below apply to it.
+            if (this.receivedNetUnion is not null)
+            {// No Wait() limits a callback request, so apply its time limit here.
+                return currentMics - requestStream.AckedMics >= timeoutMics;
+            }
+
             return requestStream.IsDisposed &&
-                currentMics >= requestStream.AckedMics + Math.Max(timeoutMics, this.Connection.Agreement.MinimumConnectionRetentionMics);
+                currentMics - requestStream.AckedMics >= Math.Max(timeoutMics, this.Connection.Agreement.MinimumConnectionRetentionMics);
         }
 
         using (this.lockObject.EnterScope())
@@ -193,6 +219,54 @@ internal sealed partial class ReceiveTransmission : IDisposable
         }
     }
 
+    /// <summary>
+    /// Writes the ranges of the genes that were received beyond <see cref="SuccessiveReceivedPosition"/>, in ascending order.<br/>
+    /// A range is reported when its genes arrive, and that acknowledgement may be lost. The sender would take the genes for lost, so every acknowledgement repeats the ranges.
+    /// </summary>
+    /// <param name="span">The destination. Each range takes two integers (start, end).</param>
+    /// <returns>The number of ranges written.</returns>
+    internal int WriteReceivedRanges(Span<byte> span)
+    {
+        using (this.lockObject.EnterScope())
+        {
+            var end = this.receivedEndPosition;
+            if (this.genes is null || end <= this.successiveReceivedPosition + 1)
+            {// Disposed, or nothing was received out of order.
+                return 0;
+            }
+
+            var chain = this.genes.DataPositionListChain;
+            var numberOfPairs = 0;
+            var start = -1;
+            for (var i = this.successiveReceivedPosition + 1; i <= end; i++)
+            {// The gene at the successive position is missing, and so is the gene at the end position.
+                if (i < end && chain.GetOrDefault(i)?.IsReceived == true)
+                {
+                    if (start < 0)
+                    {
+                        start = i;
+                    }
+                }
+                else if (start >= 0)
+                {
+                    if (span.Length < sizeof(int) * 2)
+                    {
+                        break;
+                    }
+
+                    BitConverter.TryWriteBytes(span, start);
+                    span = span.Slice(sizeof(int));
+                    BitConverter.TryWriteBytes(span, i);
+                    span = span.Slice(sizeof(int));
+                    numberOfPairs++;
+                    start = -1;
+                }
+            }
+
+            return numberOfPairs;
+        }
+    }
+
     internal async Task<NetResponse> Wait(Task<NetResponse> task, int timeoutInMilliseconds, CancellationToken cancellationToken)
     {
         var received = false;
@@ -211,14 +285,36 @@ internal sealed partial class ReceiveTransmission : IDisposable
         }
     }
 
-    internal async Task<NetResponse> Wait(Task<NetResponse> task, TimeSpan timeout, CancellationToken cancellationToken)
-    {
+    internal async Task<NetResponse> Wait(Task<NetResponse> task, TimeSpan timeout, CancellationToken cancellationToken, TimeSpan idleTimeout = default)
+    {// The timeout limits the wait while the peer is silent. After the peer has acknowledged the request or sent a part of the response, the wait ends when nothing follows for idleTimeout.
         var received = false;
         try
         {
-            var response = await task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
-            received = true;
-            return response;
+            var startedMics = Mics.FastSystem;
+            while (true)
+            {
+                try
+                {
+                    var response = await task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+                    received = true;
+                    return response;
+                }
+                catch (TimeoutException)
+                {
+                    // The cleanup also moves the time of a receiver that it keeps, so the time counts only after the response has started.
+                    var progressMics = this.Mode == NetTransmissionMode.Initial ? 0 : Volatile.Read(ref this.ReceivedOrDisposedMics);
+                    if (this.RequestStream is { } requestStream)
+                    {
+                        progressMics = Math.Max(progressMics, Volatile.Read(ref requestStream.AckedMics));
+                    }
+
+                    timeout = GetIdleWait(startedMics, progressMics, idleTimeout);
+                    if (timeout == TimeSpan.Zero)
+                    {
+                        throw;
+                    }
+                }
+            }
         }
         finally
         {
@@ -249,7 +345,7 @@ internal sealed partial class ReceiveTransmission : IDisposable
             this.genes.DataPositionListChain.Resize(totalGene);
             for (var i = 0; i < totalGene; i++)
             {
-                var gene = new ReceiveGene(this);
+                var gene = new ReceiveGene();
                 gene.Goshujin = this.genes;
                 this.genes.DataPositionListChain.Add(gene);
             }
@@ -277,7 +373,7 @@ internal sealed partial class ReceiveTransmission : IDisposable
         this.genes.DataPositionListChain.Resize(numberOfGenes);
         for (var i = 0; i < numberOfGenes; i++)
         {
-            var gene = new ReceiveGene(this);
+            var gene = new ReceiveGene();
             gene.Goshujin = this.genes;
             this.genes.DataPositionListChain.Add(gene);
         }
@@ -337,8 +433,19 @@ internal sealed partial class ReceiveTransmission : IDisposable
             {// The case that the ACK has not arrived after the receive transmission was disposed.
                 if (this.totalGene >= 0)
                 {
-                    if (this.streamResult != NetResult.Success || dataPosition >= this.totalGene || dataControl != DataControl.Valid)
-                    {// A discarded block cannot acknowledge genes it never received.
+                    if (this.streamResult != NetResult.Success)
+                    {// A discarded block cannot acknowledge genes it never received. Tell the sender instead: it would resend the genes until it gives up, and they fill its window meanwhile.
+                        if (this.discardNotices < MaxDiscardNotices &&
+                            this.Connection.ConnectionTerminal.AckQueue.AckDiscarded(this.Connection, this))
+                        {// Genes that arrive together share a notice.
+                            this.discardNotices++;
+                        }
+
+                        return;
+                    }
+
+                    if (dataPosition >= this.totalGene || dataControl != DataControl.Valid)
+                    {
                         return;
                     }
 
@@ -361,17 +468,17 @@ internal sealed partial class ReceiveTransmission : IDisposable
             {// Single send/recv
                 if (dataPosition == 0)
                 {
-                    this.gene0 ??= new(this);
+                    this.gene0 ??= new();
                     this.gene0.SetRecv(dataControl, toBeShared);
                 }
                 else if (dataPosition == 1)
                 {
-                    this.gene1 ??= new(this);
+                    this.gene1 ??= new();
                     this.gene1.SetRecv(dataControl, toBeShared);
                 }
                 else if (dataPosition == 2)
                 {
-                    this.gene2 ??= new(this);
+                    this.gene2 ??= new();
                     this.gene2.SetRecv(dataControl, toBeShared);
                 }
 
@@ -421,6 +528,10 @@ internal sealed partial class ReceiveTransmission : IDisposable
                 if (chain.GetOrDefault(dataPosition) is { } gene)
                 {
                     gene.SetRecv(dataControl, toBeShared);
+                    if (this.receivedEndPosition <= dataPosition)
+                    {
+                        this.receivedEndPosition = dataPosition + 1;
+                    }
 
                     if (this.successiveReceivedPosition == dataPosition)
                     {

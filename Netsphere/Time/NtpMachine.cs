@@ -10,8 +10,6 @@ namespace Netsphere.Machines;
 [MachineObject(UseServiceProvider = true)]
 public partial class NtpMachine : Machine
 {
-    private const string TimestampFormat = "MM-dd HH:mm:ss.fff K";
-
     /// <summary>
     /// Initializes a new instance of the <see cref="NtpMachine"/> class. The service provider creates it.
     /// </summary>
@@ -50,14 +48,13 @@ public partial class NtpMachine : Machine
         bool corrected;
         DateTime correctedNow;
 
-        var dif = Mics.GetUtcNow() - this.ntpCorrection.LastCorrectedMics;
-        if (dif > 0 && dif < Mics.FromHours(1))
+        if (this.ntpCorrection.TryGetTimeUntilNextCorrection(Mics.GetUtcNow(), out var remaining))
         {// Already correctedd
             corrected = this.ntpCorrection.TryGetCorrectedUtcNow(out correctedNow);
             this.logger.GetWriter()?.Write($"Already corrected {corrected}, {correctedNow.ToString()}");
             this.SetLoggerTimeOffset();
 
-            var ts = (Mics.FromHours(1) - dif).MicsToTimeSpan();
+            var ts = remaining.MicsToTimeSpan();
             this.TimeUntilRun = ts;
             return StateResult.Continue;
         }
@@ -105,7 +102,7 @@ public partial class NtpMachine : Machine
     private void SetLoggerTimeOffset()
     {
         var offset = this.ntpCorrection.GetTimeOffset();
-        LogUnit.SetTimestampOffset(TimeSpan.FromMilliseconds(offset.MeanTimeoffset));
+        LogUnit.SetTimestampOffset(NtpCorrection.ToSystemClockOffset(TimeSpan.FromMilliseconds(offset.MeanTimeoffset)));
     }
 
     private ILogger<NtpMachine> logger;

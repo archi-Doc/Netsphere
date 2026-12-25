@@ -10,7 +10,7 @@ namespace Netsphere.Core;
 /// </summary>
 internal sealed class SocketAddressCache
 {
-    private const int NumberOfEntries = 256; // Power of two
+    private const int NumberOfEntries = 4_096; // Power of two. Two peers that share an entry replace each other, so the table is much larger than the number of peers of a busy node.
 
     private static readonly IPEndPoint AnyIpv4 = new(IPAddress.Any, 0);
     private static readonly IPEndPoint AnyIpv6 = new(IPAddress.IPv6Any, 0);

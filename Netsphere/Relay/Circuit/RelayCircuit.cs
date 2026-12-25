@@ -69,6 +69,7 @@ public class RelayCircuit
 
     private volatile RelayKey relayKey = new();
     private long lastPingMics;
+    private long lastKeepAliveMics; // using (this.relayNodes.LockObject.EnterScope())
 
     #endregion
 
@@ -234,6 +235,7 @@ public class RelayCircuit
 
                 if (!broken)
                 {
+                    this.KeepAliveInternal();
                     return;
                 }
 
@@ -272,8 +274,13 @@ public class RelayCircuit
             if (this.lastPingMics + PingIntervalMics < Mics.FastSystem)
             {
                 this.lastPingMics = Mics.FastSystem;
-                await this.netTerminal.PacketTerminal.SendAndReceive<PingRelayPacket, PingRelayResponse>(NetAddress.Relay, new(), this.NumberOfRelays, cancellationToken, EndpointResolution.PreferIpv6, this.IsIncoming);
+                var relayKey = this.relayKey;
+                var r = await this.netTerminal.PacketTerminal.SendAndReceive<PingRelayPacket, PingRelayResponse>(NetAddress.Relay, new(), this.NumberOfRelays, cancellationToken, EndpointResolution.PreferIpv6, this.IsIncoming);
                 // Console.WriteLine(r.Result);
+                if (r.Result == NetResult.Success)
+                {// The first relay answers its owner without the relay envelope, so this response does not pass through RelayKey.TryDecrypt().
+                    relayKey.SetReceived();
+                }
             }
         }
     }
@@ -412,6 +419,25 @@ public class RelayCircuit
     private void ResetRelayKeyInternal()
     {// using (this.relayNodes.LockObject.EnterScope())
         this.relayKey = new(this.relayNodes);
+    }
+
+    private void KeepAliveInternal()
+    {// using (this.relayNodes.LockObject.EnterScope())
+        // The control connections carry no packets of their own while the circuit is in use, and must not be closed as unused.
+        // Only received packets count: sending does not show that the relays are still there, so a dead circuit expires.
+        var receivedMics = this.relayKey.LastReceivedMics;
+        if (receivedMics <= this.lastKeepAliveMics)
+        {
+            return;
+        }
+
+        this.lastKeepAliveMics = receivedMics;
+        var x = this.relayNodes.LinkedListChain.First;
+        while (x is not null)
+        {
+            x.ClientConnection.UpdateLastEventMics();
+            x = x.LinkedListLink.Next;
+        }
     }
 
     private RelayResult CanAddRelayInternal(RelayId relayId, NetEndpoint endpoint)

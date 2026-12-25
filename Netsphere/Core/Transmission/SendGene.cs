@@ -170,6 +170,7 @@ internal partial class SendGene
         }
 
         this.SentMics = currentMics;
+        connection.MarkUnanswered(currentMics);
         if (this.CurrentState == State.Initial)
         {// First send
             this.CurrentState = State.Sent;

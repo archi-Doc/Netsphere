@@ -85,7 +85,7 @@ internal sealed partial class SendTransmission : IDisposable
 
 #pragma warning disable SA1401 // Fields should be private
 
-    internal UnorderedLinkedList<SendTransmission>.Node? SendNode; // lock (ConnectionTerminal.SyncSend)
+    internal UnorderedLinkedList<SendTransmission>.Node? SendNode; // lock (ConnectionTerminal.SyncSend), kept for reuse while it is not in a list (Node.List is null).
     internal volatile int MaxReceivePosition;
 
     // internal UnorderedLinkedList<SendTransmission>.Node? AckedNode; // lock (Connection.sendTransmissions.SyncObject)
@@ -104,8 +104,6 @@ internal sealed partial class SendTransmission : IDisposable
     private SendGene? gene2; // Gene 2
     private SendGene.GoshujinClass? genes; // Multiple genes
     private int sendGeneSerial;
-    private int lastLossPosition;
-    private long lastLossMics;
     private StreamSignal? writerSignal;
 
     #endregion
@@ -317,8 +315,9 @@ internal sealed partial class SendTransmission : IDisposable
                     this.CreateFollowingPacket(DataControl.Valid, 1, span, out rentMemory);
                     this.gene1.SetSend(rentMemory);
                 }
-                else if (info.NumberOfGenes == 3)
+                else
                 {// gene0, gene1, gene2
+                    Debug.Assert(info.NumberOfGenes == 3);
                     this.GeneSerialMax = info.NumberOfGenes;
                     this.gene0 = new(this);
                     this.gene1 = new(this);
@@ -335,10 +334,6 @@ internal sealed partial class SendTransmission : IDisposable
                     Debug.Assert(span.Length == info.LastGeneSize);
                     this.CreateFollowingPacket(DataControl.Valid, 2, span, out rentMemory);
                     this.gene2.SetSend(rentMemory);
-                }
-                else
-                {
-                    return NetResult.UnknownError;
                 }
             }
             else
@@ -558,6 +553,8 @@ internal sealed partial class SendTransmission : IDisposable
 
         var completeFlag = false;
         int lossPosition = -1;
+        var maxRtt = 0; // The longest wait for an acknowledgement in this frame.
+        var proofMics = 0L; // When the latest of the acknowledged genes was sent.
         using (this.lockObject.EnterScope())
         {
             // if (this.Mode == NetTransmissionMode.Burst)
@@ -565,6 +562,13 @@ internal sealed partial class SendTransmission : IDisposable
                 maxReceivePosition < 0 || successiveReceivedPosition < 0 || successiveReceivedPosition > this.GeneSerialMax ||
                 span.Length < numberOfPairs * (sizeof(int) * 2))
             {
+                return;
+            }
+
+            if (maxReceivePosition == 0 && successiveReceivedPosition == 0 && numberOfPairs == 0 &&
+                this.Mode != NetTransmissionMode.Stream)
+            {// The receiver has discarded the transmission before it received anything: this frame acknowledges nothing. A stream that is still written is canceled by the closed window instead.
+                this.DiscardedByReceiver();
                 return;
             }
 
@@ -615,11 +619,7 @@ internal sealed partial class SendTransmission : IDisposable
             {
                 if (chain.GetOrDefault(i) is { } gene)
                 {
-                    if (gene.Dispose(true) is { } rtt)
-                    {// Exclude resent genes as they do not allow for accurate RTT measurement.
-                        this.Connection.AddRtt(rtt);
-                        gene.CongestionControl.AddRtt(rtt);
-                    }
+                    this.AcknowledgeGene(gene, ref maxRtt, ref proofMics);
                 }
             }
 
@@ -653,17 +653,14 @@ internal sealed partial class SendTransmission : IDisposable
                 {
                     if (chain.GetOrDefault(i) is { } gene)
                     {
-                        if (gene.Dispose(true) is { } rtt)
-                        {// Exclude resent genes as they do not allow for accurate RTT measurement.
-                            this.Connection.AddRtt(rtt);
-                            gene.CongestionControl.AddRtt(rtt);
-                        }
+                        this.AcknowledgeGene(gene, ref maxRtt, ref proofMics);
                     }
                 }
 
                 if (endGene - chain.StartPosition > 3)
                 {// Loss detection: Packet Threshold kPacketThreshold 3 (RFC5681, RFC6675)
-                    lossPosition = startGene;
+                    // The ranges are not sorted, since a resent gene arrives between new ones. The highest range decides.
+                    lossPosition = Math.Max(lossPosition, startGene);
                 }
 
                 /*else if (dif >= 1)
@@ -689,9 +686,19 @@ internal sealed partial class SendTransmission : IDisposable
                 }*/
             }
 
+            if (maxRtt > 0)
+            {
+                this.Connection.AddAckFrameRtt(maxRtt);
+            }
+
             if (this.Mode == NetTransmissionMode.Block)
             {
                 completeFlag = this.genes.GeneSerialListChain.Count == 0;
+                if (!completeFlag && maxReceivePosition == 0)
+                {// The receiver has discarded the block. A receiver that has received everything reports 0 too, so the completion is checked first.
+                    this.DiscardedByReceiver();
+                    return;
+                }
             }
             else if (this.Mode == NetTransmissionMode.StreamCompleted)
             {
@@ -700,28 +707,29 @@ internal sealed partial class SendTransmission : IDisposable
 
             if (lossPosition >= 0 && this.genes?.GeneSerialListChain is { } c)
             {// Loss detected
-                if (Mics.FastSystem - this.lastLossMics > this.Connection.SmoothedRtt)
-                {
-                    this.lastLossPosition = 0;
-                    this.lastLossMics = Mics.FastSystem;
-                }
-
-                var startPosition = Math.Max(this.lastLossPosition, c.StartPosition);
+                var startPosition = c.StartPosition;
 
                 if (NetConstants.LogLowLevelNet)
                 {
                     this.Connection.Logger.GetWriter(LogLevel.Debug)?.Write($"Loss detected Start: {startPosition} Loss: {lossPosition} In-flight: {this.Connection.GetCongestionControl().NumberInFlight}");
                 }
 
+                // The genes above a gap were sent after the gene in the gap, as long as that gene was sent once.
+                // A resent gene is lost again only if a gene that was sent after it has been acknowledged: every acknowledgement repeats the ranges above the gap, and those genes are older than the resent one.
+                var resentLimit = proofMics - (this.Connection.MinimumRtt >> 2);
                 for (int i = startPosition, end = Math.Min(lossPosition, c.EndPosition); i < end; i++)
                 {
                     if (c.GetOrDefault(i) is { } gene)
                     {
-                        gene.CongestionControl.LossDetected(gene);
+                        using (gene.CongestionControl.SyncObject.EnterScope())
+                        {// The state and the time are changed under this lock when the gene is sent.
+                            if (gene.CurrentState == SendGene.State.Sent || gene.SentMics < resentLimit)
+                            {
+                                gene.CongestionControl.LossDetected(gene);
+                            }
+                        }
                     }
                 }
-
-                this.lastLossPosition = Math.Max(this.lastLossPosition, lossPosition);
             }
 
             if (completeFlag)
@@ -773,6 +781,58 @@ internal sealed partial class SendTransmission : IDisposable
 
             return false;
         }
+    }
+
+    internal void ProcessReceive_Response()
+    {// using (SendTransmissions.lockObject.EnterScope())
+        // The response shows that the request has arrived, although its acknowledgement may come later, after this transmission has been released.
+        // Like an acknowledgement, it ends the backoff only for genes that were sent once, and it is not a round-trip sample, because it includes the time of the handler.
+        using (this.lockObject.EnterScope())
+        {
+            if (this.Mode == NetTransmissionMode.Burst && (this.gene0 ?? this.gene1 ?? this.gene2) is not null &&
+                SentOnce(this.gene0) && SentOnce(this.gene1) && SentOnce(this.gene2))
+            {
+                this.Connection.ResetTaichi();
+            }
+        }
+
+        static bool SentOnce(SendGene? gene)
+            => gene is null || gene.CurrentState == SendGene.State.Sent;
+    }
+
+    private void AcknowledgeGene(SendGene gene, ref int maxRtt, ref long proofMics)
+    {// using (this.lockObject.EnterScope())
+        // An acknowledgement of a resent gene may belong to an earlier datagram, unless it arrives later than the shortest round trip after the last one.
+        var sentMics = gene.SentMics;
+        if (sentMics > proofMics &&
+            (gene.CurrentState == SendGene.State.Sent || Mics.FastSystem - sentMics >= this.Connection.MinimumRtt))
+        {
+            proofMics = sentMics;
+        }
+
+        if (gene.Dispose(true) is { } rtt)
+        {// Exclude resent genes as they do not allow for accurate RTT measurement.
+            this.Connection.AddRtt(rtt);
+            gene.CongestionControl.AddRtt(rtt);
+            if (rtt > maxRtt)
+            {
+                maxRtt = rtt;
+            }
+        }
+    }
+
+    private void DiscardedByReceiver()
+    {// using (this.lockObject.EnterScope())
+        // The receiver gave up (timeout or cancellation) and ignores the genes. Resending them would only keep the window of the connection full.
+        if (this.sentTcs is not null)
+        {
+            this.sentTcs.SetResult(NetResult.Canceled);
+            this.sentTcs = null;
+        }
+
+        // Remove from sendTransmissions and dispose.
+        this.Goshujin = null;
+        this.DisposeInternal();
     }
 
     private void AcknowledgeBurstGene(ref SendGene? gene)
@@ -836,9 +896,12 @@ internal sealed partial class SendTransmission : IDisposable
             return NetResult.Closed;
         }
 
+        // The answer to a knock is the only sign of life while the window is full, so knock at least twice within the transmission timeout.
+        var maxDelay = (int)Math.Clamp(this.Connection.Agreement.TransmissionTimeout.TotalMilliseconds / 2, 1, NetConstants.MaxSendStreamDelayMilliseconds);
+        var initialDelay = Math.Min(NetConstants.InitialSendStreamDelayMilliseconds, maxDelay);
         var addSend = false;
         var sendKnock = true;
-        var delay = NetConstants.InitialSendStreamDelayMilliseconds;
+        var delay = initialDelay;
         while (true)
         {
             if (cancellationToken.IsCancellationRequested)
@@ -927,7 +990,7 @@ internal sealed partial class SendTransmission : IDisposable
                     gene.Goshujin = this.genes;
                     chain.Add(gene);
                     addSend = true;
-                    delay = NetConstants.InitialSendStreamDelayMilliseconds;
+                    delay = initialDelay;
                     Debug.Assert(gene.GeneSerial == this.GeneSerialMax);
 
                     buffer = buffer.Slice(size);
@@ -964,7 +1027,7 @@ internal sealed partial class SendTransmission : IDisposable
 
             if (sendKnock)
             {// No progress: the window update may have been lost, so ask for it again.
-                delay = Math.Min(delay << 1, NetConstants.MaxSendStreamDelayMilliseconds);
+                delay = Math.Min(delay << 1, maxDelay);
                 if (this.Connection.CloseIfTransmissionHasTimedOut())
                 {
                     return NetResult.Closed;

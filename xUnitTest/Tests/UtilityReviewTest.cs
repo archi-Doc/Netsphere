@@ -84,7 +84,7 @@ public class UtilityReviewTest
     [Fact]
     public void SocketAddressCacheReturnsTheAddressOfEveryPeer()
     {
-        const int Count = 1_000; // More than the cache can hold.
+        const int Count = 10_000; // More than the cache can hold.
 
         var cache = new SocketAddressCache();
         var received4 = new SocketAddress(AddressFamily.InterNetwork); // The socket reuses the received address.

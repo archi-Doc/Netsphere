@@ -86,7 +86,7 @@ public class LifecycleReviewTest
             BitConverter.TryWriteBytes(forged.Span.Slice(sizeof(ushort)), (ushort)0); // DestinationRelayId
             BitConverter.TryWriteBytes(forged.Span.Slice(8), (ushort)PacketType.Protected);
             BitConverter.TryWriteBytes(forged.Span.Slice(10), client.ConnectionId);
-            netTerminal.ConnectionTerminal.ProcessReceive(server.DestinationEndpoint, false, (ushort)PacketType.Protected, forged, Mics.FastSystem);
+            netTerminal.ConnectionTerminal.ProcessReceive(server.DestinationEndpoint, false, (ushort)PacketType.Protected, forged);
             Assert.True(server.IsClosed);
         }
         finally
@@ -101,7 +101,7 @@ public class LifecycleReviewTest
         Assert.True(client.CreatePacket(frame, out var authenticated));
         try
         {
-            netTerminal.ConnectionTerminal.ProcessReceive(server.DestinationEndpoint, false, (ushort)PacketType.Protected, authenticated, Mics.FastSystem);
+            netTerminal.ConnectionTerminal.ProcessReceive(server.DestinationEndpoint, false, (ushort)PacketType.Protected, authenticated);
             Assert.True(server.IsOpen);
         }
         finally

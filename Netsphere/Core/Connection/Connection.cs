@@ -15,7 +15,6 @@ using Netsphere.Relay;
 namespace Netsphere;
 
 // byte[32 = EmbryoKeyLength] Key, byte[16 = EmbryoIvLength] Iv
-internal readonly record struct Embryo(ulong Salt, byte[] Key, byte[] Iv);
 
 /// <summary>
 /// Represents an encrypted connection between two nodes. <see cref="ClientConnection"/> is the side that connected, and <see cref="ServerConnection"/> is the side that accepted.
@@ -26,6 +25,9 @@ public abstract class Connection : IDisposable
     private const int UpperRttLimit = 1_000_000; // 1000ms
     private const int MaxTaichi = 1 << 20;
     private const int DefaultRtt = 100_000; // 100ms
+    private const int ResendMarginMics = 2_000_000; // 2s: a client resends a request until its next cleaning (1s interval), and the packet takes up to UpperRttLimit.
+    private const int MaxLongDisposedRecords = 4_096; // Ended receive transmissions that a server keeps for the whole time in which the client may resend. It keeps more of them only for TransmissionDisposalMics.
+    private const uint TransmissionIdStep = 0x9E3779B1; // Odd: every id is used before one repeats. Large: an id plus ConnectionTerminal.ReceiveTransmissionGap is not another id in use.
     internal const int EmbryoSize = 64;
 
     /// <summary>
@@ -271,9 +273,47 @@ public abstract class Connection : IDisposable
 
     internal long LastEventMics { get; set; } // When any packet, including an Ack, is received, it's updated to the latest time.
 
+    internal bool Authenticated { get; private set; } // Whether an authenticated packet of the peer has been received.
+
+    /// <summary>
+    /// Gets a value indicating whether the peer has not sent a single packet for longer than the transmission timeout, although genes were sent to it.<br/>
+    /// It may have lost the connection, for example because it was restarted. <see cref="LastEventMics"/> cannot tell this, because it is also updated by the local side.
+    /// </summary>
+    internal bool IsUnresponsive
+        => this.GetSilentMics() > Mics.FromTimeSpan(this.Agreement.TransmissionTimeout);
+
+    /// <summary>
+    /// Gets a value indicating whether the peer has been silent for so long that it has certainly released the connection, even if it was only unreachable.
+    /// </summary>
+    internal bool IsForgottenByPeer
+        => this.GetSilentMics() - NetConstants.ConnectionReleaseMarginMics > Math.Max(this.Agreement.MinimumConnectionRetentionMics, this.MaxIdleTransmissionMics);
+
+    private long unansweredSinceMics; // When the first gene was sent after the last packet of the peer (0: the peer has answered).
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void MarkUnanswered(long currentMics)
+    {// Called for every gene, so write only once.
+        if (Volatile.Read(ref this.unansweredSinceMics) == 0)
+        {
+            Interlocked.CompareExchange(ref this.unansweredSinceMics, currentMics, 0);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void MarkAnswered()
+    {
+        if (Volatile.Read(ref this.unansweredSinceMics) != 0)
+        {
+            Volatile.Write(ref this.unansweredSinceMics, 0);
+        }
+    }
+
+    private long GetSilentMics()
+        => Volatile.Read(ref this.unansweredSinceMics) is var mics && mics == 0 ? 0 : Mics.FastSystem - mics;
+
     internal ICongestionControl? CongestionControl; // ConnectionTerminal.SyncSend
     internal UnorderedLinkedList<SendTransmission> SendList = new(); // lock (this.ConnectionTerminal.SyncSend)
-    internal UnorderedLinkedList<Connection>.Node? SendNode; // lock (this.ConnectionTerminal.SyncSend)
+    internal UnorderedLinkedList<Connection>.Node? SendNode; // lock (this.ConnectionTerminal.SyncSend), kept for reuse while it is not in a list (Node.List is null).
 
     internal bool UseIncomingRelay { get; set; }
 
@@ -307,6 +347,7 @@ public abstract class Connection : IDisposable
 
     private SendTransmission.GoshujinClass sendTransmissions = new(); // using (this.sendTransmissions.LockObject.EnterScope())
     private readonly Queue<TaskCompletionSource<SendTransmission?>> sendTransmissionWaiters = new(); // using (this.sendTransmissions.LockObject.EnterScope())
+    private uint lastTransmissionId = RandomVault.Default.NextUInt32(); // using (this.sendTransmissions.LockObject.EnterScope())
 
     // ReceiveTransmissionCode, using (this.receiveTransmissions.LockObject.EnterScope())
     private ReceiveTransmission.GoshujinClass receiveTransmissions = new();
@@ -365,6 +406,7 @@ public abstract class Connection : IDisposable
         this.Initialize(connection.Agreement, connection.embryo);
         this.MinimumNumberOfRelays = connection.MinimumNumberOfRelays;
         this.UseIncomingRelay = connection.UseIncomingRelay;
+        this.Authenticated = true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -389,6 +431,12 @@ public abstract class Connection : IDisposable
 
         this.CurrentState = state;
         this.UpdateLastEventMics();
+        if (state == State.Open && this is not ClientConnection { IsReverse: false })
+        {// Reopened by a packet of the peer, or as the opposite side of its connection: the silence before does not count.
+            // Connect() keeps the mark, because it does not know whether the peer is there. Otherwise a client that gives up early and connects again would never leave a lost connection.
+            this.MarkAnswered();
+        }
+
         this.OnStateChanged();
     }
 
@@ -512,10 +560,18 @@ public abstract class Connection : IDisposable
             {
                 this.SendNode = list.AddLast(this);
             }
+            else if (this.SendNode.List is null)
+            {// Removed when there was nothing to send.
+                list.AddLast(this.SendNode);
+            }
 
             if (transmission.SendNode is null)
             {
                 transmission.SendNode = this.SendList.AddLast(transmission);
+            }
+            else if (transmission.SendNode.List is null)
+            {
+                this.SendList.AddLast(transmission.SendNode);
             }
         }
     }
@@ -669,11 +725,14 @@ public abstract class Connection : IDisposable
         Debug.Assert(this.receiveTransmissions.Count == (this.receiveReceivedList.Count + this.receiveDisposedList.Count));
 
         // Release receive transmissions that have elapsed a certain time after being disposed.
+        // A server would handle a resent request again once its record is gone, so it keeps the record as long as the client may resend.
         var currentMics = Mics.FastSystem;
+        var longDisposalMics = this.IsServer ? this.MaxIdleTransmissionMics + ResendMarginMics : NetConstants.TransmissionDisposalMics;
         while (this.receiveDisposedList.First is { } node)
         {
             var transmission = node.Value;
-            if (currentMics < transmission.ReceivedOrDisposedMics + NetConstants.TransmissionDisposalMics)
+            var disposalMics = this.receiveDisposedList.Count > MaxLongDisposedRecords ? NetConstants.TransmissionDisposalMics : longDisposalMics; // A long timeout and many requests must not fill the memory.
+            if (currentMics < transmission.ReceivedOrDisposedMics + disposalMics)
             {
                 break;
             }
@@ -814,6 +873,10 @@ public abstract class Connection : IDisposable
                     else
                     {// -> DisposedList
                         // transmission.ReceivedOrDisposedNode = this.receiveDisposedList.AddLast(transmission);
+                        if (node.List == this.receiveDisposedList)
+                        {// Disposed again: the time was updated, and the cleaning relies on the order of the list.
+                            this.receiveDisposedList.MoveToLast(node);
+                        }
                     }
                 }
 
@@ -866,6 +929,17 @@ public abstract class Connection : IDisposable
         }
     }
 
+    internal void AddAckFrameRtt(int maxRttMics)
+    {// The samples of an Ack frame are spread over the ack delay, and adding them one by one erases the variation.
+        // Keep the retransmission timeout above the longest wait of the frame, so that a frame that is a little late does not start a round of retransmissions.
+        using var scope = this.rttLock.EnterScope();
+        var deviation = (Math.Min(maxRttMics, UpperRttLimit) - this.smoothedRtt) >> 2;
+        if (this.rttvar < deviation)
+        {
+            this.rttvar = deviation;
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void IncrementResendCount()
     {
@@ -885,10 +959,15 @@ public abstract class Connection : IDisposable
             return;
         }
 
+        if (this.MinimumNumberOfRelays == 0)
+        {// Direct: the same endpoint as the genes and the deferred acks. Resolving DestinationNode.Address again allocates an IPEndPoint and an IPAddress for every frame.
+            this.PacketTerminal.SendPacketWithoutRelay(this.DestinationEndpoint, rentArray, default, false);
+            return;
+        }
+
         // Resolve to the address family of DestinationEndpoint. PreferIpv6 could pick the other family, and the peer drops protected packets from an unexpected endpoint.
         var endpointResolution = this.DestinationEndpoint.EndPoint?.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? EndpointResolution.Ipv6 : EndpointResolution.Ipv4;
-        var destinationAddress = this.MinimumNumberOfRelays == 0 ? this.DestinationNode.Address : new NetAddress(this.DestinationEndpoint);
-        this.PacketTerminal.SendPacket(destinationAddress, rentArray, default, this.MinimumNumberOfRelays, endpointResolution, this.UseIncomingRelay);
+        this.PacketTerminal.SendPacket(new NetAddress(this.DestinationEndpoint), rentArray, default, this.MinimumNumberOfRelays, endpointResolution, this.UseIncomingRelay);
     }
 
     internal void SendCloseFrame()
@@ -934,7 +1013,6 @@ public abstract class Connection : IDisposable
         if (result == ProcessSendResult.Complete)
         {// Delete the node if there is no gene to send.
             this.SendList.Remove(node);
-            transmission.SendNode = default;
         }
         else if (result == ProcessSendResult.Remaining)
         {// If there are remaining genes, move it to the end.
@@ -944,8 +1022,8 @@ public abstract class Connection : IDisposable
         return this.SendList.Count == 0 ? ProcessSendResult.Complete : ProcessSendResult.Remaining;
     }
 
-    internal void ProcessReceive(NetEndpoint endpoint, BytePool.RentedMemory toBeShared, long currentSystemMics)
-    {// Checked: endpoint, toBeShared.Length
+    internal void ProcessReceive(BytePool.RentedMemory toBeShared)
+    {// Checked: the source endpoint, toBeShared.Length
         if (this.CurrentState == State.Disposed)
         {
             return;
@@ -980,6 +1058,14 @@ public abstract class Connection : IDisposable
                 return;
             }
 
+            this.MarkAnswered();
+            Connection? opposite = this is ClientConnection client ? client.BidirectionalConnection : (this as ServerConnection)?.BidirectionalConnection;
+            opposite?.MarkAnswered(); // The peer keeps and releases both sides of a bidirectional connection together.
+            if (!this.Authenticated)
+            {
+                this.Authenticated = true;
+            }
+
             if (written < 2)
             {
                 return;
@@ -1000,28 +1086,28 @@ public abstract class Connection : IDisposable
             }
             else if (frameType == FrameType.Ack)
             {// Ack
-                this.ProcessReceive_Ack(endpoint, rentMemory);
+                this.ProcessReceive_Ack(rentMemory);
             }
             else if (frameType == FrameType.FirstGene)
             {// FirstGene
-                this.ProcessReceive_FirstGene(endpoint, rentMemory);
+                this.ProcessReceive_FirstGene(rentMemory);
             }
             else if (frameType == FrameType.FollowingGene)
             {// FollowingGene
-                this.ProcessReceive_FollowingGene(endpoint, rentMemory);
+                this.ProcessReceive_FollowingGene(rentMemory);
             }
             else if (frameType == FrameType.Knock)
             {// Knock
-                this.ProcessReceive_Knock(endpoint, rentMemory);
+                this.ProcessReceive_Knock(rentMemory);
             }
             else if (frameType == FrameType.KnockResponse)
             {// KnockResponse
-                this.ProcessReceive_KnockResponse(endpoint, rentMemory);
+                this.ProcessReceive_KnockResponse(rentMemory);
             }
         }
     }
 
-    internal void ProcessReceive_Ack(NetEndpoint endPoint, BytePool.RentedMemory toBeShared)
+    internal void ProcessReceive_Ack(BytePool.RentedMemory toBeShared)
     {// uint TransmissionId, ushort NumberOfPairs, { int StartGene, int EndGene } x pairs
         var span = toBeShared.Span;
         using (this.sendTransmissions.LockObject.EnterScope())
@@ -1081,7 +1167,7 @@ public abstract class Connection : IDisposable
         }
     }
 
-    internal void ProcessReceive_FirstGene(NetEndpoint endPoint, BytePool.RentedMemory toBeShared)
+    internal void ProcessReceive_FirstGene(BytePool.RentedMemory toBeShared)
     {// First gene
         var span = toBeShared.Span;
         if (span.Length < FirstGeneFrame.LengthExcludingFrameType)
@@ -1126,6 +1212,7 @@ public abstract class Connection : IDisposable
         long maxStreamLength = 0;
         ulong dataId = 0;
         var startStream = false;
+        var responseStarted = false;
         using (this.receiveTransmissions.LockObject.EnterScope())
         {
             if (this.IsClosedOrDisposed)
@@ -1142,6 +1229,7 @@ public abstract class Connection : IDisposable
                 else if (transmission.Mode != NetTransmissionMode.Initial)
                 {// Processing the first packet is limited to the initial state, as the state gets cleared.
                     // An incomplete burst must not acknowledge the entire transmission.
+                    this.RefreshReceiveTransmission(transmission); // The server resends the response: keep answering it.
                     goto ProcessGene;
                 }
 
@@ -1169,11 +1257,13 @@ public abstract class Connection : IDisposable
                 }
 
                 this.RefreshReceiveTransmission(transmission);
+                responseStarted = true;
             }
             else
             {// Server side
                 if (this.receiveTransmissions.TransmissionIdChain.TryGetValue(transmissionId, out transmission))
                 {// The same TransmissionId already exists.
+                    this.RefreshReceiveTransmission(transmission); // The client resends the request. It would be handled again without the record.
                     goto ProcessGene;
                 }
 
@@ -1223,6 +1313,17 @@ public abstract class Connection : IDisposable
 ProcessGene:
         this.UpdateLastEventMics();
 
+        if (responseStarted)
+        {// The request has arrived. Tell it before the response is processed, because a complete response lets the caller release the request.
+            using (this.sendTransmissions.LockObject.EnterScope())
+            {
+                if (this.sendTransmissions.TransmissionIdChain.TryGetValue(transmissionId - this.ConnectionTerminal.ReceiveTransmissionGap, out var request))
+                {
+                    request.ProcessReceive_Response();
+                }
+            }
+        }
+
         // FirstGeneFrameCode (DataKind + DataId + Data...)
         transmission.ProcessReceive_Gene(dataControl, 0, toBeShared.Slice(16));
 
@@ -1239,7 +1340,7 @@ ProcessGene:
         }
     }
 
-    internal void ProcessReceive_FollowingGene(NetEndpoint endPoint, BytePool.RentedMemory toBeShared)
+    internal void ProcessReceive_FollowingGene(BytePool.RentedMemory toBeShared)
     {// Following gene
         var span = toBeShared.Span;
         if (span.Length < FollowingGeneFrame.LengthExcludingFrameType)
@@ -1274,7 +1375,7 @@ ProcessGene:
         transmission.ProcessReceive_Gene(dataControl, dataPosition, toBeShared.Slice(FollowingGeneFrame.LengthExcludingFrameType));
     }
 
-    internal void ProcessReceive_Knock(NetEndpoint endPoint, BytePool.RentedMemory toBeShared)
+    internal void ProcessReceive_Knock(BytePool.RentedMemory toBeShared)
     {// KnockResponseFrameCode
         if (toBeShared.Memory.Length < (KnockFrame.Length - 2))
         {
@@ -1326,7 +1427,7 @@ ProcessGene:
         this.SendPriorityFrame(frame);
     }
 
-    internal void ProcessReceive_KnockResponse(NetEndpoint endPoint, BytePool.RentedMemory toBeShared)
+    internal void ProcessReceive_KnockResponse(BytePool.RentedMemory toBeShared)
     {// KnockResponseFrameCode
         var span = toBeShared.Span;
         if (span.Length < (KnockResponseFrame.Length - 2))
@@ -1626,8 +1727,9 @@ ProcessGene:
 
         uint transmissionId;
         do
-        {
-            transmissionId = RandomVault.Default.NextUInt32();
+        {// A sequence from a random start: a random id could be that of an ended receive transmission, which stays registered for a while.
+            this.lastTransmissionId += TransmissionIdStep;
+            transmissionId = this.lastTransmissionId;
         }
         while (transmissionId == 0 || this.sendTransmissions.TransmissionIdChain.ContainsKey(transmissionId));
 
@@ -1665,6 +1767,13 @@ ProcessGene:
             transmission.ReceivedOrDisposedMics = Mics.FastSystem; // Received mics
             this.receiveReceivedList.MoveToLast(node);
             return true;
+        }
+        else if (transmission.ReceivedOrDisposedNode is { } disposedNode &&
+            disposedNode.List == this.receiveDisposedList)
+        {// The peer still resends, so the acknowledgement was lost: keep the record that answers it, and keep the list ordered by time.
+            // The result stays false, because an ended transmission does not show that the connection is in use.
+            transmission.ReceivedOrDisposedMics = Mics.FastSystem; // Disposed mics
+            this.receiveDisposedList.MoveToLast(disposedNode);
         }
 
         return false;

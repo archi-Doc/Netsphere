@@ -74,6 +74,7 @@ public sealed partial class ActiveNode : NetNode
     public void ConnectionSucceeded()
     {
         this.LastConnectedMicsValue = Mics.FastCorrected;
+        this.IsVerified = true;
     }
 
     #region FieldAndProperty
@@ -84,6 +85,12 @@ public sealed partial class ActiveNode : NetNode
     [Key(2)]
     [Link(Type = ChainType.ReverseOrdered, Accessibility = ValueLinkAccessibility.Public, GenerateValue = true)]
     public long LastConnectedMics { get; private set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether this node connected to the node, or the node was added because of its connection to this node. It is not serialized, so a node received from another node is not verified.
+    /// </summary>
+    [IgnoreMember]
+    internal bool IsVerified { get; set; }
 
     #endregion
 }

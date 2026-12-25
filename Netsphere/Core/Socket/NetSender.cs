@@ -275,7 +275,7 @@ internal class NetSender
         }
     }*/
 
-    private static void ReturnQueuedMemory(Queue<Item> queue)
+    internal static void ReturnQueuedMemory(Queue<Item> queue)
     {
         while (queue.TryDequeue(out var item))
         {
