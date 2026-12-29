@@ -19,7 +19,7 @@
 
 
   <ItemGroup>
-    <PackageReference Include="CrystalData" Version="0.53.0" />
+    <PackageReference Include="CrystalData" Version="0.57.0" />
   </ItemGroup>
 
 </Project>

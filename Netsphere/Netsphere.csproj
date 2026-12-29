@@ -25,7 +25,7 @@
     <PackageReference Include="BigMachines" Version="0.64.1" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" />
     <PackageReference Include="SimpleCommandLine" Version="0.52.0" />
-    <PackageReference Include="Tinyhand" Version="0.152.0" />
+    <PackageReference Include="Tinyhand" Version="0.154.1" />
     <PackageReference Include="ValueLink" Version="0.125.0" />
   </ItemGroup>
 
