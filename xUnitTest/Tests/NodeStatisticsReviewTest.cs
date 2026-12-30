@@ -141,6 +141,74 @@ public class NodeStatisticsReviewTest
     }
 
     [Fact]
+    public void KeyOfTheNodeListReplacesTheStoredKey()
+    {
+        var nodes = Enumerable.Range(1, 4).Select(CreateNode).ToArray();
+        var control = this.Create<NodeControl>(string.Join(',', nodes.AsEnumerable()));
+        control.ReportLifelineNodeConnection(nodes[0], ConnectionResult.Success); // Online and active
+        control.ReportLifelineNodeConnection(nodes[1], ConnectionResult.Failure); // Offline
+        control.ReportLifelineNodeConnection(nodes[3], ConnectionResult.Success); // The key does not change. nodes[2] is not checked.
+        var data = TinyhandSerializer.SerializeObject(control);
+
+        var changed = Enumerable.Range(0, 3).Select(x => new NetNode(nodes[x].Address, CreateKey(101 + x))).ToArray();
+        var restored = this.Create<NodeControl>($"{changed[0]},{changed[1]},{changed[2]},{nodes[3]}", data);
+        restored.LoadNodeList(); // The unit loads the option again when it is prepared.
+
+        // The connection history belongs to the stored key.
+        Assert.Equal(1, restored.CountLinfelineOnline);
+        Assert.Equal(0, restored.CountLinfelineOffline);
+        Assert.True(restored.TryGetLifelineOnlineNode(out var node));
+        Assert.Equal(nodes[3], new NetNode(node));
+        Assert.Equal(1, restored.CountActive);
+        Assert.True(restored.TryGetActiveNode(out node));
+        Assert.Equal(nodes[3], new NetNode(node));
+
+        Assert.Equal(changed.Select(x => x.ToString()).Order(), TakeUncheckedNodes(restored).Order());
+
+        // The node becomes online and active with the new key, and the new key is stored.
+        restored.ReportLifelineNodeConnection(changed[0], ConnectionResult.Success);
+        Assert.Equal(2, restored.CountLinfelineOnline);
+        Assert.Equal(2, restored.CountActive);
+        restored = this.Create<NodeControl>(string.Empty, TinyhandSerializer.SerializeObject(restored));
+        Assert.Equal(2, restored.CountLinfelineOnline);
+        Assert.Equal(2, restored.CountActive);
+        Assert.Equal(changed.Skip(1).Select(x => x.ToString()).Order(), TakeUncheckedNodes(restored).Order());
+    }
+
+    [Fact]
+    public void KeyOfTheNodeListReplacesTheStoredKeyOfAnActiveNode()
+    {// The address is stored only in the list of active nodes.
+        var node = CreateNode(1);
+        var control = this.CreateNodeControl();
+        control.ReportActiveNodeConnection(node, ConnectionResult.Success);
+        var data = TinyhandSerializer.SerializeObject(control);
+
+        var changed = new NetNode(node.Address, CreateKey(2));
+        var restored = this.Create<NodeControl>(changed.ToString(), data);
+        Assert.Equal(0, restored.CountActive);
+        Assert.Equal([changed.ToString()], TakeUncheckedNodes(restored));
+
+        restored = this.Create<NodeControl>(node.ToString(), data); // Same key
+        Assert.Equal(1, restored.CountActive);
+    }
+
+    [Fact]
+    public void FirstEntryOfADuplicateAddressInTheNodeListIsUsed()
+    {
+        var first = CreateNode(1);
+        var second = new NetNode(first.Address, CreateKey(2));
+        var control = this.Create<NodeControl>($"{first},{second}");
+        control.ReportLifelineNodeConnection(first, ConnectionResult.Success);
+        control.LoadNodeList();
+
+        Assert.Equal(1, control.CountLinfelineOnline); // The history is kept.
+        Assert.True(control.TryGetLifelineOnlineNode(out var node));
+        Assert.Equal(first, new NetNode(node));
+        Assert.Equal(1, control.CountActive);
+        Assert.False(control.TryGetUncheckedLifelineNode(out _));
+    }
+
+    [Fact]
     public void ActiveNodesAreReportedAndReplaced()
     {
         var control = this.CreateNodeControl();
@@ -441,6 +509,17 @@ public class NodeStatisticsReviewTest
 
     private static EncryptionPublicKey CreateKey(int number)
         => new((ulong)number, 1, 2, 3);
+
+    private static List<string> TakeUncheckedNodes(NodeControl control)
+    {
+        var list = new List<string>();
+        while (control.TryGetUncheckedLifelineNode(out var x))
+        {
+            list.Add(x.ToString());
+        }
+
+        return list;
+    }
 
     private static byte[] Serialize(NetNode node, long lastConnectedMics)
         => TinyhandSerializer.SerializeObject(new ActiveNode(new LifelineNode(node) { LastConnectedMics = lastConnectedMics }));
