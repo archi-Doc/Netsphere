@@ -542,7 +542,7 @@ A `SyncResponder` runs on the receive thread and must return at once. An `AsyncR
 | `EnablePing` | `true` | Answers pings from public addresses |
 | `NodeName` | Random | Name reported to nodes that ping this node |
 | `NodeSecretKey` | New key | Secret key of the node as text; see [Identity and security](#identity-and-security) |
-| `NodeList` | Empty | Known nodes for `NodeControl`, separated by commas |
+| `NodeList` | Empty | Known nodes for `NodeControl`, separated by commas. Their public keys take precedence over the keys in the stored state |
 | `NetsphereId` | 0 | Application-defined network number, reported to nodes that ping this node |
 | `EnableAlternative` | `false` | Starts a second terminal on UDP port 49151, so that a process can connect to itself (`Alternative.NetNode`). Only one process on a computer can use it. For tests |
 | `EnableTemporaryIpv6Address` | `false` | Allows temporary IPv6 addresses (Windows) |

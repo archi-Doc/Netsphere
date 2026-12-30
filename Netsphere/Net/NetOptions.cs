@@ -40,6 +40,7 @@ public partial record NetOptions
     /// <summary>
     /// Gets or sets the known nodes that <see cref="Netsphere.Stats.NodeControl"/> starts with, as comma-separated <see cref="NetNode"/> texts.
     /// </summary>
+    /// <remarks>The public keys take precedence over the stored state of <see cref="Netsphere.Stats.NodeControl"/>: to change the key of a node, change it here.</remarks>
     [SimpleOption("NodeList", Description = "Node addresses to connect", ReadFromEnvironment = true)]
     public string NodeList { get; set; } = string.Empty;
 

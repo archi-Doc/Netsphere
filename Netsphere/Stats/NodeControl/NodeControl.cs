@@ -701,18 +701,45 @@ public sealed partial class NodeControl
     }
 
     /// <summary>
-    /// Adds the nodes of <see cref="NetOptions.NodeList"/> that are not in the list of lifeline nodes yet.
+    /// Adds the nodes of <see cref="NetOptions.NodeList"/> to the lifeline nodes.
     /// </summary>
+    /// <remarks>The public key of the option takes precedence over the stored key: a lifeline node with the same address and another key is replaced and checked again, and such an active node is removed.<br/>
+    /// If the option contains an address more than once, the first entry is used.</remarks>
     internal void LoadNodeList()
     {// Load NetOptions.NodeList
         var nodes = this.netBase.NetOptions.NodeList;
+        var addresses = new HashSet<NetAddress>();
         using (this.lifelineNodes.LockObject.EnterScope())
         {
-            foreach (var x in nodes.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            using (this.activeNodes.LockObject.EnterScope())
             {
-                if (NetNode.TryParse(x, out var node, out _) &&
-                    !this.lifelineNodes.AddressChain.ContainsKey(node.Address))
-                {// New
+                foreach (var x in nodes.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (!NetNode.TryParse(x, out var node, out _) ||
+                        !addresses.Add(node.Address))
+                    {// Not a node, or a duplicate address. Without the check, entries with different keys would replace each other each time the option is loaded.
+                        continue;
+                    }
+
+                    if (node.PublicKey.IsValid &&
+                        this.activeNodes.AddressChain.TryGetValue(node.Address, out var activeNode) &&
+                        !activeNode.PublicKey.Equals(node.PublicKey))
+                    {// Another key is stored for the address. The node becomes active again after a connection with the key of the option.
+                        activeNode.Goshujin = default;
+                    }
+
+                    if (this.lifelineNodes.AddressChain.TryGetValue(node.Address, out var lifelineNode))
+                    {
+                        if (!node.PublicKey.IsValid ||
+                            lifelineNode.PublicKey.Equals(node.PublicKey))
+                        {// Keep the node and its connection history.
+                            continue;
+                        }
+
+                        lifelineNode.Goshujin = default; // Another key is stored for the address. Its connection history does not apply to the key of the option.
+                    }
+
+                    // New
                     var item = new LifelineNode(node);
                     this.lifelineNodes.Add(item);
                     this.lifelineNodes.UncheckedListChain.AddFirst(item);
